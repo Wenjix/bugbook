@@ -58,7 +58,7 @@ struct HarborSidebarView<ContextualContent: View>: View {
             .padding(.trailing, -ShellZoomMetrics.size(2))
 
             // ── Fixed Zone ──────────────────────────────────
-            // Vertical navigation list. Click replaces focused pane; Cmd+click opens new workspace tab.
+            // Vertical navigation list. Click replaces the active tab; Cmd+click opens a new tab.
             VStack(alignment: .leading, spacing: ShellZoomMetrics.size(1)) {
                 ForEach(ShellNavigationItems.visible) { item in
                     ShellSidebarShortcutRow(
@@ -416,8 +416,6 @@ enum ShellNavigationItems {
         ShellNavItem(id: "search", label: "Search", icon: "magnifyingglass", notification: .quickOpen),
         ShellNavItem(id: "meeting", label: "Meeting", icon: "waveform", notification: .openMeetings),
         ShellNavItem(id: "calendar", label: "Calendar", icon: "calendar.badge.clock", notification: .openCalendar),
-        ShellNavItem(id: "terminal", label: "Terminal", icon: "terminal", notification: .openTerminal),
-        ShellNavItem(id: "browser", label: "Browser", icon: "globe", notification: .openBrowser),
         ShellNavItem(id: "mail", label: "Mail", icon: "envelope", notification: .openMail),
         ShellNavItem(id: "notes", label: "Notes", icon: "doc.text", notification: .openDailyNote)
     ]
@@ -437,6 +435,9 @@ struct SidebarResizeHandle: View {
         Rectangle()
             .fill(Color.clear)
             .frame(width: 6)
+            // Zero layout width: the handle overlays the sidebar/content seam
+            // instead of inserting a window-background gutter between them.
+            .padding(.horizontal, -3)
             .contentShape(Rectangle())
             .onHover { hovering in
                 if hovering {

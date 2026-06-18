@@ -4,10 +4,9 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Tab bar at the top of the content area. Each tab owns a pane layout.
+/// Tab bar at the top of the content area. Each tab owns one document.
 struct WorkspaceTabBar: View {
     var workspaceManager: WorkspaceManager
-    var browserManager: BrowserManager?
     var sidebarOpen: Bool
     var currentView: ViewMode = .editor
     var recordingPagePath: String?
@@ -131,7 +130,7 @@ struct WorkspaceTabBar: View {
                 .buttonStyle(.plain)
                 .padding(.horizontal, ShellZoomMetrics.size(8))
                 .padding(.bottom, ShellZoomMetrics.size(2))
-                .help("Open in new workspace")
+                .help("Open in new tab")
                 .onHover { isAddWorkspaceHovered = $0 }
             }
             .padding(.leading, 0)
@@ -200,21 +199,12 @@ struct WorkspaceTabBar: View {
             if currentView == .graphView { return "Graph" }
             if currentView == .calendar { return "Calendar" }
         }
-        // In splits, prefer the first document pane over terminal for the tab title
-        let leaf = ws.root.firstDocumentLeaf ?? ws.focusedLeaf
-        if let leaf {
-            return leaf.content.paneItemTitle
-        }
-        return ws.name
+        return ws.content.paneItemTitle
     }
 
     private func isWorkspaceRecording(_ ws: Workspace) -> Bool {
         guard let path = recordingPagePath else { return false }
-        guard let leaf = ws.focusedLeaf else { return false }
-        if case .document(let file) = leaf.content {
-            return file.path == path
-        }
-        return false
+        return ws.openFile?.path == path
     }
 
     private func tabIcon(for ws: Workspace) -> String? {
@@ -223,8 +213,7 @@ struct WorkspaceTabBar: View {
             if currentView == .graphView { return "sf:point.3.connected.trianglepath.dotted" }
             if currentView == .calendar { return "sf:calendar" }
         }
-        guard let leaf = ws.focusedLeaf else { return nil }
-        return leaf.content.paneItemIcon
+        return ws.content.paneItemIcon
     }
 
     private func workspaceTabFrameReader(for workspaceID: UUID) -> some View {
@@ -280,29 +269,12 @@ struct WorkspaceTabBar: View {
         }
 
         let title = tabTitle(for: workspace)
-        let browserSnapshots = detachedBrowserSnapshots(for: workspace)
         let bootstrap = ContentViewBootstrap(
             workspaces: [workspace],
             activeWorkspaceIndex: 0,
-            browserSnapshots: browserSnapshots,
             layoutPersistenceEnabled: false
         )
         DetachedWindowManager.shared.openWindow(title: title, bootstrap: bootstrap)
-    }
-
-    private func detachedBrowserSnapshots(for workspace: Workspace) -> [UUID: BrowserPaneSnapshot] {
-        guard let browserManager else { return [:] }
-        let snapshots: [(UUID, BrowserPaneSnapshot)] = workspace.allLeaves.compactMap { leaf -> (UUID, BrowserPaneSnapshot)? in
-            guard leaf.tabs.contains(where: { content in
-                guard case .document(let file) = content else { return false }
-                return file.isBrowser
-            }),
-                  let snapshot = browserManager.snapshot(for: leaf.id) else {
-                return nil
-            }
-            return (leaf.id, snapshot)
-        }
-        return Dictionary(uniqueKeysWithValues: snapshots)
     }
 
     private func insertionIndex(for location: CGPoint) -> Int? {
@@ -400,17 +372,16 @@ private struct TabItemView: View {
         return Color.clear
     }
 
-    @ViewBuilder
     private var tabIconView: some View {
-        if let icon, !icon.isEmpty {
-            if icon.hasPrefix("sf:") {
-                Image(systemName: String(icon.dropFirst(3)))
-                    .font(ShellZoomMetrics.font(Typography.caption))
-                    .foregroundStyle(.secondary)
-            } else if icon.unicodeScalars.first?.properties.isEmoji == true {
-                Text(icon).font(ShellZoomMetrics.font(14))
-            }
+        PageIconView(
+            icon: icon,
+            imageSize: ShellZoomMetrics.size(14),
+            symbolFont: ShellZoomMetrics.font(Typography.caption),
+            emojiFont: ShellZoomMetrics.font(14)
+        ) {
+            EmptyView()
         }
+        .foregroundStyle(.secondary)
     }
 }
 

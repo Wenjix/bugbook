@@ -57,8 +57,10 @@ enum BugbookFeatureGate {
         legacyPanesEnabled
     }
 
+    /// Always on: in the tabs-only model every restored tab needs its document
+    /// loaded at launch, otherwise restored/migrated/reopened tabs render blank.
     static var shouldRestoreWorkspaceDocumentsAtLaunch: Bool {
-        legacyPanesEnabled
+        true
     }
 
     static var shouldScanLegacyWorkspaces: Bool {
@@ -73,10 +75,6 @@ enum BugbookFeatureGate {
         legacyPanesEnabled
     }
 
-    static var defaultSplitPaneContent: PaneContent {
-        legacyPanesEnabled ? .terminal() : .emptyDocument()
-    }
-
     static var visibleSettingsTabs: [SettingsTabDescriptor] {
         if legacyPanesEnabled {
             return [
@@ -86,8 +84,6 @@ enum BugbookFeatureGate {
                 SettingsTabDescriptor(id: "search", label: "Search", icon: "magnifyingglass"),
                 SettingsTabDescriptor(id: "ai", label: "AI", icon: "cpu"),
                 SettingsTabDescriptor(id: "google", label: "Google", icon: "person.badge.key"),
-                SettingsTabDescriptor(id: "terminal", label: "Terminal", icon: "terminal"),
-                SettingsTabDescriptor(id: "browser", label: "Browser", icon: "globe"),
                 SettingsTabDescriptor(id: "agents", label: "Agents", icon: "person.2"),
                 SettingsTabDescriptor(id: "shortcuts", label: "Shortcuts", icon: "keyboard"),
             ]
@@ -114,8 +110,10 @@ enum BugbookFeatureGate {
         switch kind {
         case .page, .database, .databaseRow, .meetings, .artifact:
             return true
-        case .mail, .calendar, .browser, .graphView, .skill, .gateway, .chat:
+        case .mail, .calendar, .graphView, .skill, .gateway, .chat:
             return legacyPanesEnabled
+        case .removed:
+            return false
         }
     }
 
@@ -130,8 +128,6 @@ enum BugbookFeatureGate {
 
     static func allowsPaneContent(_ content: PaneContent) -> Bool {
         switch content {
-        case .terminal:
-            return legacyPanesEnabled
         case .document(let file):
             if file.isEmptyTab {
                 return true
@@ -145,25 +141,6 @@ enum BugbookFeatureGate {
         return .emptyDocument(id: content.id)
     }
 
-    static var paneLauncherBuiltInPanes: [(label: String, icon: String, content: PaneContent)] {
-        if legacyPanesEnabled {
-            return [
-                ("Browser", "globe", .browserDocument()),
-                ("Terminal", "terminal", .terminal()),
-                ("Home", "house", .emptyDocument()),
-                ("Mail", "envelope", .mailDocument()),
-                ("Calendar", "calendar", .calendarDocument()),
-                ("Meetings", "person.2", .meetingsDocument()),
-                ("Gateway", "square.grid.2x2", .gatewayDocument()),
-            ]
-        }
-
-        return [
-            ("Notes", "doc.text", .emptyDocument()),
-            ("Meeting", "waveform", .meetingsDocument()),
-        ]
-    }
-
     static func allowsNotification(_ name: Notification.Name) -> Bool {
         guard !legacyPanesEnabled else { return true }
         let blocked: Set<String> = [
@@ -173,10 +150,6 @@ enum BugbookFeatureGate {
             Notification.Name.openMail.rawValue,
             Notification.Name.openCalendar.rawValue,
             Notification.Name.openGateway.rawValue,
-            Notification.Name.openTerminal.rawValue,
-            Notification.Name.openBrowser.rawValue,
-            Notification.Name.browserFocusAddressBar.rawValue,
-            Notification.Name.browserPrint.rawValue,
         ]
         return !blocked.contains(name.rawValue)
     }
@@ -187,81 +160,10 @@ enum BugbookFeatureGate {
     }
 }
 
-extension PaneNode.Leaf {
-    func sanitizedForCurrentMode() -> (leaf: PaneNode.Leaf, changed: Bool) {
-        var changed = false
-        let selectedID = activeTabID
-        var nextTabs: [PaneContent] = []
-        nextTabs.reserveCapacity(tabs.count)
-
-        for tab in tabs {
-            guard BugbookFeatureGate.allowsPaneContent(tab) else {
-                changed = true
-                continue
-            }
-            nextTabs.append(tab)
-        }
-
-        if nextTabs.isEmpty {
-            nextTabs = [.emptyDocument(id: id)]
-            changed = true
-        }
-
-        var nextSelectedIndex = nextTabs.firstIndex { $0.id == selectedID } ?? 0
-        nextSelectedIndex = min(max(nextSelectedIndex, 0), nextTabs.count - 1)
-
-        if nextSelectedIndex != selectedTabIndex {
-            changed = true
-        }
-
-        return (
-            PaneNode.Leaf(id: id, tabs: nextTabs, selectedTabIndex: nextSelectedIndex),
-            changed
-        )
-    }
-}
-
-extension PaneNode {
-    func sanitizedForCurrentMode() -> (node: PaneNode, changed: Bool) {
-        switch self {
-        case .leaf(let leaf):
-            let result = leaf.sanitizedForCurrentMode()
-            return (.leaf(result.leaf), result.changed)
-        case .split(let split):
-            let first = split.first.sanitizedForCurrentMode()
-            let second = split.second.sanitizedForCurrentMode()
-            return (
-                .split(PaneNode.Split(
-                    id: split.id,
-                    axis: split.axis,
-                    ratio: split.ratio,
-                    first: first.node,
-                    second: second.node
-                )),
-                first.changed || second.changed
-            )
-        }
-    }
-}
-
 extension Workspace {
-    func sanitizedForCurrentMode() -> (workspace: Workspace, changed: Bool) {
-        let result = root.sanitizedForCurrentMode()
-        let nextFocusedPaneId = result.node.findLeaf(id: focusedPaneId)?.id
-            ?? result.node.firstLeaf?.id
-            ?? focusedPaneId
-        let changed = result.changed || nextFocusedPaneId != focusedPaneId
-
-        return (
-            Workspace(
-                id: id,
-                name: name,
-                icon: icon,
-                root: result.node,
-                focusedPaneId: nextFocusedPaneId,
-                createdAt: createdAt
-            ),
-            changed
-        )
+    /// nil = this tab's content is not allowed in the current mode (e.g. a
+    /// `.removed`-kind sentinel from an old layout); the caller prunes the tab.
+    func sanitizedForCurrentMode() -> Workspace? {
+        BugbookFeatureGate.allowsPaneContent(content) ? self : nil
     }
 }
