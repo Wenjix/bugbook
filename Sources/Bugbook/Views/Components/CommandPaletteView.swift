@@ -4,13 +4,10 @@ import AppKit
 enum CommandPaletteDestination {
     case inPlace
     case newWorkspaceTab
-    case splitRight
 }
 
 enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
     case page
-    case terminal
-    case browser
     case mail
     case calendar
     case meetings
@@ -30,8 +27,6 @@ enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
     var noun: String {
         switch self {
         case .page: return "Page"
-        case .terminal: return "Terminal"
-        case .browser: return "Browser"
         case .mail: return "Mail"
         case .calendar: return "Calendar"
         case .meetings: return "Meetings"
@@ -41,7 +36,7 @@ enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
 
     var newLabel: String {
         switch self {
-        case .mail: return "New Mail Pane"
+        case .mail: return "New Mail Tab"
         default: return "New \(noun)"
         }
     }
@@ -49,8 +44,6 @@ enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .page: return "doc.text"
-        case .terminal: return "terminal"
-        case .browser: return "globe"
         case .mail: return "envelope"
         case .calendar: return "calendar"
         case .meetings: return "person.2"
@@ -62,7 +55,7 @@ enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
         switch self {
         case .mail, .calendar, .meetings, .home:
             return true
-        case .page, .terminal, .browser:
+        case .page:
             return false
         }
     }
@@ -70,8 +63,6 @@ enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
     var content: PaneContent? {
         switch self {
         case .page: return nil
-        case .terminal: return .terminal()
-        case .browser: return .browserDocument(urlString: "bugbook://browser", title: "Browser")
         case .mail: return .mailDocument()
         case .calendar: return .calendarDocument()
         case .meetings: return .meetingsDocument()
@@ -82,8 +73,6 @@ enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
     var searchAliases: [String] {
         switch self {
         case .page: return ["page", "pages", "note", "notes"]
-        case .terminal: return ["terminal", "shell", "cli"]
-        case .browser: return ["browser", "web"]
         case .mail: return ["mail", "email", "inbox"]
         case .calendar: return ["calendar", "schedule"]
         case .meetings: return ["meeting", "meetings"]
@@ -111,14 +100,12 @@ enum CommandPaletteCreateKind: String, CaseIterable, Identifiable {
 struct CommandPaletteOpenPaneReference: Identifiable, Equatable {
     let workspaceIndex: Int
     let workspaceID: UUID
-    let paneID: UUID
-    let tabID: UUID
     let content: PaneContent
     let title: String
     let icon: String
 
     var id: String {
-        "open:\(workspaceID.uuidString):\(paneID.uuidString):\(tabID.uuidString)"
+        "open:\(workspaceID.uuidString):\(content.id.uuidString)"
     }
 }
 
@@ -579,7 +566,6 @@ private struct PaletteSection: Identifiable {
 private enum CommandPaletteSubmitVariant {
     case primary
     case flip
-    case splitRight
 }
 
 // MARK: - Section Header
@@ -702,7 +688,7 @@ struct CommandPaletteView: View {
     }
 
     private var placeholderText: String {
-        isNewTabMode ? "Open in new workspace…" : "Go to…"
+        isNewTabMode ? "Open in new tab…" : "Go to…"
     }
 
     private var query: String {
@@ -880,9 +866,6 @@ struct CommandPaletteView: View {
             Text("·")
                 .foregroundStyle(.quaternary)
             Text("⌘↵ \(flipActionLabel(for: selectedItem))")
-            Text("·")
-                .foregroundStyle(.quaternary)
-            Text("⌥↵ Split →")
         }
         .font(.system(size: Typography.caption, weight: .medium))
         .foregroundStyle(.secondary)
@@ -925,33 +908,21 @@ struct CommandPaletteView: View {
         var refs: [(rank: Int, ref: CommandPaletteOpenPaneReference)] = []
 
         for (workspaceIndex, workspace) in workspaceManager.workspaces.enumerated() {
-            for leaf in workspace.allLeaves {
-                for content in leaf.tabs {
-                    guard BugbookFeatureGate.allowsPaneContent(content) else { continue }
-                    guard let descriptor = openPaneDescriptor(for: content) else { continue }
+            let content = workspace.content
+            guard BugbookFeatureGate.allowsPaneContent(content) else { continue }
+            guard let descriptor = openPaneDescriptor(for: content) else { continue }
 
-                    let rank = openPaneRank(
-                        workspaceIndex: workspaceIndex,
-                        activeWorkspaceIndex: activeIndex,
-                        workspace: workspace,
-                        leaf: leaf,
-                        content: content
-                    )
-
-                    refs.append((
-                        rank,
-                        CommandPaletteOpenPaneReference(
-                            workspaceIndex: workspaceIndex,
-                            workspaceID: workspace.id,
-                            paneID: leaf.id,
-                            tabID: content.id,
-                            content: content,
-                            title: descriptor.title,
-                            icon: descriptor.icon
-                        )
-                    ))
-                }
-            }
+            let rank = workspaceIndex == activeIndex ? 0 : 10_000 + workspaceIndex * 100
+            refs.append((
+                rank,
+                CommandPaletteOpenPaneReference(
+                    workspaceIndex: workspaceIndex,
+                    workspaceID: workspace.id,
+                    content: content,
+                    title: descriptor.title,
+                    icon: descriptor.icon
+                )
+            ))
         }
 
         return refs
@@ -962,43 +933,15 @@ struct CommandPaletteView: View {
             .map(\.ref)
     }
 
-    private func openPaneRank(
-        workspaceIndex: Int,
-        activeWorkspaceIndex: Int,
-        workspace: Workspace,
-        leaf: PaneNode.Leaf,
-        content: PaneContent
-    ) -> Int {
-        let workspacePenalty = workspaceIndex == activeWorkspaceIndex ? 0 : 10_000 + workspaceIndex * 100
-        let leafPenalty = workspace.focusedPaneId == leaf.id ? 0 : 20
-        let tabPenalty = leaf.activeTabID == content.id ? 0 : 5
-        return workspacePenalty + leafPenalty + tabPenalty
-    }
-
     private func openPaneDescriptor(for content: PaneContent) -> (title: String, icon: String)? {
         switch content {
-        case .terminal:
-            return ("Terminal", "terminal")
         case .document(let file):
-            if file.isBrowser {
-                return (browserTitle(for: file), "globe")
-            }
             if file.isMail { return ("Mail", "envelope") }
             if file.isCalendar { return ("Calendar", "calendar") }
             if file.isMeetings { return ("Meetings", "person.2") }
             if file.isGateway { return ("Home", "house") }
             return nil
         }
-    }
-
-    private func browserTitle(for file: OpenFile) -> String {
-        if let displayName = file.displayName, !displayName.isEmpty, displayName != "Browser" {
-            return displayName
-        }
-        if let host = URL(string: file.path)?.host, !host.isEmpty {
-            return host
-        }
-        return "Browser"
     }
 
     private func existingSingletonReference(
@@ -1022,7 +965,7 @@ struct CommandPaletteView: View {
     }
 
     private func isOpenPage(_ entry: FileEntry) -> Bool {
-        workspaceManager.allDocumentLeaves().contains { _, _, file in
+        workspaceManager.allDocuments().contains { _, file in
             file.kind == .page && file.path == entry.path
         }
     }
@@ -1070,20 +1013,15 @@ struct CommandPaletteView: View {
             return isNewTabMode ? .newWorkspaceTab : .inPlace
         case .flip:
             return isNewTabMode ? .inPlace : .newWorkspaceTab
-        case .splitRight:
-            return .splitRight
         }
     }
 
     private func openPaneDestination(for variant: CommandPaletteSubmitVariant) -> CommandPaletteDestination {
-        if variant == .splitRight {
-            return .splitRight
-        }
-        return .inPlace
+        .inPlace
     }
 
     private func primaryActionLabel(for item: PaletteItem?) -> String {
-        guard let item else { return isNewTabMode ? "Open in New Workspace" : "Navigate" }
+        guard let item else { return isNewTabMode ? "Open in New Tab" : "Navigate" }
         switch item {
         case .askAI:
             return "Ask AI"
@@ -1092,12 +1030,12 @@ struct CommandPaletteView: View {
         case .create(let action) where action.existingReference != nil:
             return "Focus"
         default:
-            return isNewTabMode ? "Open in New Workspace" : "Navigate"
+            return isNewTabMode ? "Open in New Tab" : "Navigate"
         }
     }
 
     private func flipActionLabel(for item: PaletteItem?) -> String {
-        guard let item else { return isNewTabMode ? "Navigate" : "Open in Workspace" }
+        guard let item else { return isNewTabMode ? "Navigate" : "Open in New Tab" }
         switch item {
         case .askAI:
             return "Ask AI"
@@ -1106,7 +1044,7 @@ struct CommandPaletteView: View {
         case .create(let action) where action.existingReference != nil:
             return "Focus"
         default:
-            return isNewTabMode ? "Navigate" : "Open in Workspace"
+            return isNewTabMode ? "Navigate" : "Open in New Tab"
         }
     }
 
@@ -1131,12 +1069,9 @@ struct CommandPaletteView: View {
                 let hasShift = modifiers.contains(.shift)
                 let hasControl = modifiers.contains(.control)
                 let commandOnly = hasCommand && !hasOption && !hasShift && !hasControl
-                let optionOnly = hasOption && !hasCommand && !hasShift && !hasControl
 
                 if commandOnly {
                     submitCurrent(.flip)
-                } else if optionOnly {
-                    submitCurrent(.splitRight)
                 } else {
                     submitCurrent(.primary)
                 }
@@ -1159,30 +1094,17 @@ struct CommandPaletteView: View {
         return relative == entry.path ? entry.name : relative
     }
 
-    @ViewBuilder
     private func fileIcon(for entry: FileEntry) -> some View {
-        if let icon = entry.icon, !icon.isEmpty {
-            if icon.hasPrefix("custom:") {
-                let path = String(icon.dropFirst(7))
-                if let nsImage = NSImage(contentsOfFile: path) {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                } else {
-                    defaultFileIcon(for: entry)
-                }
-            } else if icon.hasPrefix("sf:") {
-                Image(systemName: String(icon.dropFirst(3)))
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            } else if icon.unicodeScalars.first?.properties.isEmoji == true {
-                Text(icon).font(.system(size: 14))
-            } else {
-                defaultFileIcon(for: entry)
-            }
-        } else {
+        PageIconView(
+            icon: entry.icon,
+            imageSize: 18,
+            symbolFont: .system(size: 13),
+            emojiFont: .system(size: 14),
+            cornerRadius: 0
+        ) {
             defaultFileIcon(for: entry)
         }
+        .foregroundStyle(.secondary)
     }
 
     @ViewBuilder

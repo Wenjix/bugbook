@@ -6,6 +6,7 @@ final class BugbookUITests: XCTestCase {
 
     var app: XCUIApplication!
     private var workspaceURL: URL!
+    private var profileURL: URL!
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -13,6 +14,12 @@ final class BugbookUITests: XCTestCase {
         workspaceURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("BugbookUITests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workspaceURL, withIntermediateDirectories: true)
+        // Isolated Application Support profile — the app honors
+        // BUGBOOK_APP_SUPPORT_DIR so tests can never touch the real
+        // Settings/WorkspaceLayouts directories.
+        profileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BugbookUITestsProfile-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: profileURL, withIntermediateDirectories: true)
         try seedDailyNotesDatabase(in: workspaceURL)
     }
 
@@ -21,13 +28,18 @@ final class BugbookUITests: XCTestCase {
         if let workspaceURL {
             try? FileManager.default.removeItem(at: workspaceURL)
         }
+        if let profileURL {
+            try? FileManager.default.removeItem(at: profileURL)
+        }
         workspaceURL = nil
+        profileURL = nil
         app = nil
     }
 
     private func launchApp(legacyPanes: Bool = false) {
         app.launchEnvironment["BUGBOOK_LEGACY_PANES"] = legacyPanes ? "1" : "0"
         app.launchEnvironment["BUGBOOK_PROFILE_WORKSPACE_PATH"] = workspaceURL.path
+        app.launchEnvironment["BUGBOOK_APP_SUPPORT_DIR"] = profileURL.path
         app.launchEnvironment["BUGBOOK_SKIP_KEYCHAIN_SECRETS"] = "1"
         app.launchEnvironment["BUGBOOK_DISABLE_SENTRY"] = "1"
         app.launch()
@@ -179,42 +191,7 @@ final class BugbookUITests: XCTestCase {
         XCTAssertFalse(app.buttons["shell-nav-home"].exists)
         XCTAssertFalse(app.buttons["shell-nav-search"].exists)
         XCTAssertFalse(app.buttons["shell-nav-calendar"].exists)
-        XCTAssertFalse(app.buttons["shell-nav-terminal"].exists)
-        XCTAssertFalse(app.buttons["shell-nav-browser"].exists)
         XCTAssertFalse(app.buttons["shell-nav-mail"].exists)
     }
 
-    func testDefaultModeDoesNotExposeBrowserPane() {
-        launchApp()
-
-        XCTAssertFalse(app.otherElements["browser-pane"].exists)
-        XCTAssertFalse(app.textFields["browser-new-tab-search"].exists)
-        XCTAssertFalse(app.textFields["browser-omnibar"].exists)
-    }
-
-    /// Opening the Browser pane via the app shortcut must surface browser UI
-    /// without crashing the app. This exercises Chromium startup in the built
-    /// macOS bundle.
-    func testLegacyBrowserShortcutOpensBrowserPane() throws {
-        guard ProcessInfo.processInfo.environment["BUGBOOK_RUN_LEGACY_PANE_UI_TESTS"] == "1" else {
-            throw XCTSkip("Legacy panes are feature-flagged off by default; run with BUGBOOK_RUN_LEGACY_PANE_UI_TESTS=1.")
-        }
-
-        launchApp(legacyPanes: true)
-        app.typeKey("b", modifierFlags: [.command, .shift])
-
-        let newTabSearch = app.textFields["browser-new-tab-search"]
-        let omnibar = app.textFields["browser-omnibar"]
-        let browserPane = app.otherElements["browser-pane"]
-
-        let browserAppeared =
-            newTabSearch.waitForExistence(timeout: 5) ||
-            omnibar.waitForExistence(timeout: 5) ||
-            browserPane.waitForExistence(timeout: 5)
-
-        XCTAssertTrue(
-            browserAppeared,
-            "Browser pane did not appear after Cmd-Shift-B — possible Chromium startup or helper bundle regression"
-        )
-    }
 }

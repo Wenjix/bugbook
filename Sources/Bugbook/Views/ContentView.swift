@@ -4,12 +4,10 @@ import AppKit
 import os
 import Sentry
 import BugbookCore
-import GhosttyKit
 
 struct ContentViewBootstrap {
     var workspaces: [Workspace]
     var activeWorkspaceIndex: Int
-    var browserSnapshots: [UUID: BrowserPaneSnapshot] = [:]
     var layoutPersistenceEnabled: Bool = true
 }
 
@@ -19,8 +17,6 @@ private final class LegacyPaneServices {
     let mailService = MailService()
     let calendarVM = CalendarViewModel()
     let meetingNotificationService = MeetingNotificationService()
-    let terminalManager = TerminalManager()
-    let browserManager = BrowserManager()
 }
 
 @MainActor
@@ -37,6 +33,34 @@ private struct ShellTopChromeUnderlapModifier: ViewModifier {
             content.ignoresSafeArea(.container, edges: .top)
         } else {
             content
+        }
+    }
+}
+
+/// Captures the NSWindow hosting a SwiftUI view so per-window state (e.g. key
+/// window checks for app-wide command notifications) can be derived.
+private struct HostingWindowReader: NSViewRepresentable {
+    @Binding var window: NSWindow?
+
+    func makeNSView(context: Context) -> HostingWindowReaderView {
+        let view = HostingWindowReaderView()
+        view.onWindowChange = { window = $0 }
+        return view
+    }
+
+    func updateNSView(_ nsView: HostingWindowReaderView, context: Context) {
+        nsView.onWindowChange = { window = $0 }
+    }
+}
+
+private final class HostingWindowReaderView: NSView {
+    var onWindowChange: ((NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let window = window
+        DispatchQueue.main.async { [weak self] in
+            self?.onWindowChange?(window)
         }
     }
 }
@@ -201,9 +225,9 @@ struct ContentView: View {
     // Cmd+K deferred navigation: set by palette closure, consumed by .onChange in ContentView's own cycle
     @State private var pendingCmdKNavigation: CmdKNavRequest?
 
-    // Pane replacement guard: amber warning for active terminal panes
-    @State private var paneReplaceWarningId: UUID?
-    @State private var paneReplaceWarningTask: Task<Void, Never>?
+    /// The NSWindow hosting this ContentView (one ContentView per window).
+    @State private var hostingWindow: NSWindow?
+
 
     private struct CmdKNavRequest: Equatable {
         let entry: FileEntry
@@ -257,14 +281,6 @@ struct ContentView: View {
 
     private var meetingNotificationService: MeetingNotificationService {
         legacyServices.meetingNotificationService
-    }
-
-    private var terminalManager: TerminalManager {
-        legacyServices.terminalManager
-    }
-
-    private var browserManager: BrowserManager {
-        legacyServices.browserManager
     }
 
     var body: some View {
@@ -369,6 +385,7 @@ struct ContentView: View {
         let baseView = view
             .ignoresSafeArea()
             .frame(minWidth: 420, minHeight: 420)
+            .background(HostingWindowReader(window: $hostingWindow))
 
         return applyLifecycleNotifications(
             to: applyLifecycleObservers(
@@ -379,14 +396,18 @@ struct ContentView: View {
         )
     }
 
+    /// True when this ContentView's window is the key window — used to keep
+    /// app-wide command notifications (e.g. Cmd+N) from fanning out to every
+    /// open window. Defaults to acting when the window is not yet resolved.
+    private var isHostingWindowKey: Bool {
+        hostingWindow.map(\.isKeyWindow) ?? true
+    }
+
     private func performInitialLifecycleSetup() {
         Log.profileMarker("appInitialLifecycleStart")
         loadAppSettings()
         initializeWorkspace()
         applyTheme(appState.settings.theme)
-        if BugbookFeatureGate.shouldInitializeLegacyServices {
-            applyTerminalColorScheme(appState.settings.terminalColorScheme)
-        }
         editorZoomScale = clampedEditorZoomScale(editorZoomScale)
         editorUI.setFocusModeEnabled(appState.settings.focusModeOnType)
         if BugbookFeatureGate.shouldWarmTranscriptionAtLaunch {
@@ -408,17 +429,6 @@ struct ContentView: View {
         view
             .onChange(of: appState.settings) { _, newSettings in
                 appSettingsStore.save(newSettings)
-                if BugbookFeatureGate.shouldInitializeLegacyServices {
-                    applyTerminalColorScheme(newSettings.terminalColorScheme)
-                }
-            }
-            .onChange(of: appState.settings.browserHistoryEnabled) { _, enabled in
-                guard BugbookFeatureGate.shouldInitializeLegacyServices else { return }
-                browserManager.setHistoryEnabled(enabled)
-            }
-            .onChange(of: appState.settings.browserExtensionPaths) { _, extensionPaths in
-                guard BugbookFeatureGate.shouldInitializeLegacyServices else { return }
-                browserManager.configureExtensions(extensionPaths)
             }
             .onChange(of: appState.settings.theme) { _, newTheme in
                 applyTheme(newTheme)
@@ -463,10 +473,11 @@ struct ContentView: View {
             .onChange(of: appState.settings.focusModeOnType) { _, enabled in
                 editorUI.setFocusModeEnabled(enabled)
             }
-            .onChange(of: workspaceManager.activeWorkspace?.focusedPaneId) { _, _ in
+            .onChange(of: workspaceManager.activeWorkspaceIndex) { _, _ in
                 hideFormattingPanel()
                 closeDatabaseRowModal()
                 updateSidebarContextType()
+                ensureActiveTabDocumentLoaded()
             }
             .onChange(of: appState.currentView) { _, newView in
                 handleCurrentViewChange(newView)
@@ -477,11 +488,6 @@ struct ContentView: View {
         view
             .onChange(of: workspaceManager.activeWorkspaceIndex) { _, _ in
                 updateSidebarContextType()
-            }
-            .onChange(of: workspaceManager.workspaces) { _, workspaces in
-                guard BugbookFeatureGate.shouldInitializeLegacyServices else { return }
-                let paneIDs = Set(workspaces.flatMap { $0.allLeaves.map(\.id) })
-                browserManager.cleanup(validPaneIDs: paneIDs)
             }
             .onChange(of: appState.isRecording) { _, recording in
                 handleRecordingChange(recording)
@@ -495,6 +501,7 @@ struct ContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 flushDirtyTabs()
+                appState.flushPendingAiThreadWrites()
             }
             .onDisappear {
                 handleViewDisappear()
@@ -508,12 +515,12 @@ struct ContentView: View {
                     saveTask?.cancel()
                     saveTask = nil
                     editorDraftStore.clearPageDraft(path: path)
-                    let matchingWorkspaceTabIDs = workspaceManager.allDocumentLeaves()
+                    let matchingWorkspaceTabIDs = workspaceManager.allDocuments()
                         .filter { $0.file.path == path }
                         .map(\.file.id)
                     for tabID in matchingWorkspaceTabIDs {
                         cleanupTabDocuments(tabID)
-                        _ = workspaceManager.closeTab(tabId: tabID, closePaneWhenLastTab: true)
+                        _ = workspaceManager.closeTab(tabId: tabID)
                     }
                     // Also clean up legacy tab system
                     let closingIds = appState.openTabs.filter { $0.path == path }.map(\.id)
@@ -594,7 +601,7 @@ struct ContentView: View {
     }
 
     private func applyCommandNotifications<V: View>(to view: V) -> some View {
-        applyPaneNotifications(
+        applyTabNotifications(
             to: applyZoomNotifications(
                 to: applySecondaryCommandNotifications(
                     to: applyPrimaryCommandNotifications(to: view)
@@ -603,102 +610,47 @@ struct ContentView: View {
         )
     }
 
-    private func applyPaneNotifications<V: View>(to view: V) -> some View {
+    private func applyTabNotifications<V: View>(to view: V) -> some View {
         view
             .onChange(of: pendingCmdKNavigation) { _, request in
                 handlePendingCmdKNavigation(request)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .splitPaneRight)) { _ in
-                _ = workspaceManager.splitFocusedPane(
-                    axis: .horizontal,
-                    newContent: BugbookFeatureGate.defaultSplitPaneContent
-                )
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .splitPaneDown)) { _ in
-                _ = workspaceManager.splitFocusedPane(
-                    axis: .vertical,
-                    newContent: BugbookFeatureGate.defaultSplitPaneContent
-                )
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .closeWorkspace)) { _ in
-                closeActiveWorkspace()
             }
             .onReceive(NotificationCenter.default.publisher(for: .switchWorkspace)) { notification in
                 if let index = notification.object as? Int {
                     workspaceManager.switchWorkspace(to: index)
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .focusPaneByIndex)) { notification in
-                if let index = notification.object as? Int,
-                   let ws = workspaceManager.activeWorkspace {
-                    let leaves = ws.root.allLeaves
-                    if index < leaves.count {
-                        workspaceManager.setFocusedPane(id: leaves[index].id)
-                    }
-                }
+            .onReceive(NotificationCenter.default.publisher(for: .cycleTabsForward)) { _ in
+                workspaceManager.cycleWorkspace(step: 1)
+                updateSidebarContextType()
             }
-            .onReceive(NotificationCenter.default.publisher(for: .movePaneFocusLeft)) { _ in
-                moveFocusToAdjacentPane(direction: .left)
+            .onReceive(NotificationCenter.default.publisher(for: .cycleTabsBackward)) { _ in
+                workspaceManager.cycleWorkspace(step: -1)
+                updateSidebarContextType()
             }
-            .onReceive(NotificationCenter.default.publisher(for: .movePaneFocusRight)) { _ in
-                moveFocusToAdjacentPane(direction: .right)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .movePaneFocusUp)) { _ in
-                moveFocusToAdjacentPane(direction: .up)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .movePaneFocusDown)) { _ in
-                moveFocusToAdjacentPane(direction: .down)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .cyclePaneTabsForward)) { _ in
-                cycleFocusedPaneTabs(step: 1)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .cyclePaneTabsBackward)) { _ in
-                cycleFocusedPaneTabs(step: -1)
-            }
-    }
-
-    private enum FocusDirection { case left, right, up, down }
-
-    /// Move focus to the next pane in the given direction.
-    /// Simple approach: cycle through all leaves in tree order.
-    private func moveFocusToAdjacentPane(direction: FocusDirection) {
-        guard let ws = workspaceManager.activeWorkspace else { return }
-        let leaves = ws.allLeaves
-        guard leaves.count > 1 else { return }
-        guard let currentIndex = leaves.firstIndex(where: { $0.id == ws.focusedPaneId }) else { return }
-
-        let nextIndex: Int
-        switch direction {
-        case .right, .down:
-            nextIndex = (currentIndex + 1) % leaves.count
-        case .left, .up:
-            nextIndex = (currentIndex - 1 + leaves.count) % leaves.count
-        }
-        workspaceManager.setFocusedPane(id: leaves[nextIndex].id)
     }
 
     private func applyPrimaryCommandNotifications<V: View>(to view: V) -> some View {
         view
             .onReceive(NotificationCenter.default.publisher(for: .newNote)) { _ in
-                createNewFile()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .newPaneTab)) { _ in
-                guard let leaf = workspaceManager.focusedPane else { return }
-                createPaneTab(in: leaf)
+                // Only the key window's ContentView acts — every open window
+                // receives this app-wide notification.
+                guard isHostingWindowKey else { return }
+                // Same pane-aware path as the palette's "New Page" — the legacy
+                // openTabs path created the file but never surfaced it.
+                createNewFile(destination: .inPlace)
             }
             .onReceive(NotificationCenter.default.publisher(for: .newTab)) { _ in
                 appState.newEmptyTab()
             }
             .onReceive(NotificationCenter.default.publisher(for: .closeTab)) { _ in
-                closeFocusedPaneTabOrWorkspace()
+                closeActiveTab()
             }
             .onReceive(NotificationCenter.default.publisher(for: .reopenClosedItem)) { _ in
-                reopenClosedPaneItem()
+                reopenClosedTab()
             }
             .onReceive(NotificationCenter.default.publisher(for: .saveFile)) { _ in
-                if !postBrowserCommandIfFocused(.browserSavePage) {
-                    forceSave()
-                }
+                forceSave()
             }
             .onReceive(NotificationCenter.default.publisher(for: .openExternalFiles)) { _ in
                 drainPendingExternalFiles()
@@ -721,12 +673,7 @@ struct ContentView: View {
                 appState.commandPaletteOpen.toggle()
             }
             .onReceive(NotificationCenter.default.publisher(for: .findInPage)) { _ in
-                if !postBrowserCommandIfFocused(.browserFind) {
-                    NotificationCenter.default.post(name: .findInPane, object: nil)
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .findInPane)) { _ in
-                _ = postBrowserCommandIfFocused(.browserFind)
+                NotificationCenter.default.post(name: .findInPane, object: nil)
             }
             .onReceive(NotificationCenter.default.publisher(for: .quickOpenNewTab)) { _ in
                 workspaceManager.addWorkspace()
@@ -771,14 +718,6 @@ struct ContentView: View {
                 guard BugbookFeatureGate.allowsNotification(.openGateway) else { return }
                 presentEditorPane(.gatewayDocument())
             }
-            .onReceive(NotificationCenter.default.publisher(for: .openTerminal)) { _ in
-                guard BugbookFeatureGate.allowsNotification(.openTerminal) else { return }
-                presentEditorPane(.terminal())
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .openBrowser)) { _ in
-                guard BugbookFeatureGate.allowsNotification(.openBrowser) else { return }
-                presentEditorPane(.browserDocument())
-            }
             .onReceive(NotificationCenter.default.publisher(for: .toggleShortcutOverlay)) { _ in
                 withAnimation(.easeInOut(duration: 0.15)) {
                     appState.showShortcutOverlay.toggle()
@@ -788,33 +727,23 @@ struct ContentView: View {
                 createNewDatabase()
             }
             .onReceive(NotificationCenter.default.publisher(for: .navigateBack)) { _ in
-                if !postBrowserCommandIfFocused(.browserBack) {
-                    navigateBackInActiveTab()
-                }
+                navigateBackInActiveTab()
             }
             .onReceive(NotificationCenter.default.publisher(for: .navigateForward)) { _ in
-                if !postBrowserCommandIfFocused(.browserForward) {
-                    navigateForwardInActiveTab()
-                }
+                navigateForwardInActiveTab()
             }
     }
 
     private func applyZoomNotifications<V: View>(to view: V) -> some View {
         view
             .onReceive(NotificationCenter.default.publisher(for: .editorZoomIn)) { _ in
-                if !postBrowserCommandIfFocused(.browserZoomIn) {
-                    adjustEditorZoom(by: 0.1)
-                }
+                adjustEditorZoom(by: 0.1)
             }
             .onReceive(NotificationCenter.default.publisher(for: .editorZoomOut)) { _ in
-                if !postBrowserCommandIfFocused(.browserZoomOut) {
-                    adjustEditorZoom(by: -0.1)
-                }
+                adjustEditorZoom(by: -0.1)
             }
             .onReceive(NotificationCenter.default.publisher(for: .editorZoomReset)) { _ in
-                if !postBrowserCommandIfFocused(.browserZoomReset) {
-                    resetEditorZoom()
-                }
+                resetEditorZoom()
             }
     }
 
@@ -902,9 +831,8 @@ struct ContentView: View {
     }
 
     private func updateSidebarContextType() {
-        guard let ws = workspaceManager.activeWorkspace,
-              let focusedLeaf = ws.focusedLeaf else { return }
-        appState.sidebarContextType = SidebarContextType.from(focusedLeaf.content)
+        guard let content = workspaceManager.activeContent else { return }
+        appState.sidebarContextType = SidebarContextType.from(content)
     }
 
     @ViewBuilder
@@ -913,83 +841,40 @@ struct ContentView: View {
             Color.black.opacity(0.3)
                 .onTapGesture { appState.commandPaletteOpen = false }
 
-            if appState.commandPaletteMode == .splitLauncher {
-                VStack {
+            VStack {
+                Spacer()
+                HStack {
                     Spacer()
-                    HStack {
-                        Spacer()
-                        PaneLauncher(
-                            variant: .wide,
-                            fileTree: appState.fileTree,
-                            onSelect: { content, direction in
-                                guard BugbookFeatureGate.allowsPaneContent(content) else { return }
-                                appState.commandPaletteOpen = false
-                                switch direction {
-                                case .right:
-                                    _ = workspaceManager.splitFocusedPane(axis: .horizontal, newContent: content)
-                                case .down:
-                                    _ = workspaceManager.splitFocusedPane(axis: .vertical, newContent: content)
-                                case .newTab:
-                                    workspaceManager.addWorkspaceWith(content: content)
-                                }
-                            },
-                            onDismiss: { appState.commandPaletteOpen = false },
-                            onNavigateInPlace: { content in
-                                guard BugbookFeatureGate.allowsPaneContent(content) else { return }
-                                appState.commandPaletteOpen = false
-                                // For workspace pages, use proper file navigation (loads content from disk).
-                                // For built-in panes (terminal, mail, etc.), use direct content replacement.
-                                if case .document(let file) = content,
-                                   !file.path.hasPrefix("bugbook://"),
-                                   !file.path.isEmpty,
-                                   !file.isEmptyTab {
-                                    navigateToFilePath(file.path)
-                                } else {
-                                    openContentInFocusedPane(content)
-                                }
+                    CommandPaletteView(
+                        appState: appState,
+                        workspaceManager: workspaceManager,
+                        isPresented: $appState.commandPaletteOpen,
+                        onSelectFile: { entry, destination in
+                            DispatchQueue.main.async {
+                                openLauncherFile(entry, destination: destination)
                             }
-                        )
-                        .popoverSurface(cornerRadius: Radius.xl)
-                        Spacer()
-                    }
+                        },
+                        onCreate: { kind, destination in
+                            DispatchQueue.main.async {
+                                createLauncherItem(kind, destination: destination)
+                            }
+                        },
+                        onOpenPane: { reference, destination in
+                            DispatchQueue.main.async {
+                                openLauncherPane(reference, destination: destination)
+                            }
+                        },
+                        onAskAI: { prompt in
+                            NotificationCenter.default.post(
+                                name: .askAI,
+                                object: nil,
+                                userInfo: ["prompt": prompt]
+                            )
+                        }
+                    )
                     Spacer()
                 }
-            } else {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        CommandPaletteView(
-                            appState: appState,
-                            workspaceManager: workspaceManager,
-                            isPresented: $appState.commandPaletteOpen,
-                            onSelectFile: { entry, destination in
-                                DispatchQueue.main.async {
-                                    openLauncherFile(entry, destination: destination)
-                                }
-                            },
-                            onCreate: { kind, destination in
-                                DispatchQueue.main.async {
-                                    createLauncherItem(kind, destination: destination)
-                                }
-                            },
-                            onOpenPane: { reference, destination in
-                                DispatchQueue.main.async {
-                                    openLauncherPane(reference, destination: destination)
-                                }
-                            },
-                            onAskAI: { prompt in
-                                NotificationCenter.default.post(
-                                    name: .askAI,
-                                    object: nil,
-                                    userInfo: ["prompt": prompt]
-                                )
-                            }
-                        )
-                        Spacer()
-                    }
-                    Spacer()
-                }
+                Spacer()
             }
         }
     }
@@ -1012,44 +897,12 @@ struct ContentView: View {
         .disabled(!isEnabled)
     }
 
-    @discardableResult
-    private func postBrowserCommandIfFocused(_ name: Notification.Name, object: Any? = nil) -> Bool {
-        guard let targetPaneID = browserCommandPaneID else { return false }
-        guard loadedLegacyPaneServices?.browserManager != nil else { return false }
-        NotificationCenter.default.post(name: name, object: object ?? targetPaneID)
-        return true
-    }
-
-    private var browserCommandPaneID: UUID? {
-        focusedBrowserPaneID ?? soleBrowserPaneID
-    }
-
-    private var activeWorkspaceLeaves: [PaneNode.Leaf] {
-        workspaceManager.activeWorkspace?.allLeaves ?? []
-    }
-
     private var shellShowsSidebarPanel: Bool {
         appState.sidebarVisible
     }
 
-    private var focusedBrowserPaneID: UUID? {
-        guard let leaf = workspaceManager.focusedPane else { return nil }
-        guard case .document(let file) = leaf.content, file.isBrowser else { return nil }
-        return leaf.id
-    }
-
-    private var soleBrowserPaneID: UUID? {
-        let browserLeaves = activeWorkspaceLeaves.filter { leaf in
-            guard case .document(let file) = leaf.content else { return false }
-            return file.isBrowser
-        }
-        guard browserLeaves.count == 1 else { return nil }
-        return browserLeaves.first?.id
-    }
-
     private var contextualSidebarActiveFilePath: String? {
-        guard let leaf = workspaceManager.activeWorkspace?.focusedLeaf,
-              case .document(let file) = leaf.content,
+        guard let file = workspaceManager.focusedOpenFile,
               !file.path.isEmpty,
               !file.path.hasPrefix("bugbook://") else {
             return nil
@@ -1060,9 +913,7 @@ struct ContentView: View {
     private func handleViewDisappear() {
         flushDirtyTabs()
         appSettingsStore.save(appState.settings)
-        loadedLegacyPaneServices?.terminalManager.shutdown()
-        loadedLegacyPaneServices?.browserManager.persistAllSessions()
-        paneReplaceWarningTask?.cancel()
+        appState.flushPendingAiThreadWrites()
         aiInitTask?.cancel()
         aiInitTask = nil
         fileTreeRefreshTask?.cancel()
@@ -1080,11 +931,11 @@ struct ContentView: View {
         guard BugbookFeatureGate.allowsPaneContent(content) else { return }
         appState.currentView = .editor
         appState.showSettings = false
-        openOrFocusPane(content)
+        openOrFocusTab(content)
     }
 
     /// Handle a tap on a sidebar fixed-zone navigation item.
-    /// Default: replace the focused pane. Cmd-click: open in a new workspace tab.
+    /// Default: replace the active tab. Cmd-click: open in a new tab.
     private func handleNavItemTap(_ item: ShellNavItem, inNewTab: Bool) {
         guard BugbookFeatureGate.allowsSidebarItem(id: item.id) else { return }
         appState.currentView = .editor
@@ -1110,8 +961,6 @@ struct ContentView: View {
         case "home": content = .gatewayDocument()
         case "meeting": content = .meetingsDocument()
         case "calendar": content = .calendarDocument()
-        case "terminal": content = .terminal()
-        case "browser": content = .browserDocument()
         case "mail": content = .mailDocument()
         default: return
         }
@@ -1119,7 +968,7 @@ struct ContentView: View {
         if inNewTab {
             workspaceManager.addWorkspaceWith(content: content)
         } else {
-            openContentInFocusedPane(content)
+            openContentInActiveTab(content)
         }
     }
 
@@ -1290,24 +1139,16 @@ struct ContentView: View {
     // MARK: - Main Content
 
     private var activeDocumentForAiDrawer: BlockDocument? {
-        workspaceManager.activeWorkspace.flatMap { ws in
-            ws.focusedLeaf.flatMap { blockDocuments[$0.activeTabID] }
-        }
+        workspaceManager.activeTabID.flatMap { blockDocuments[$0] }
     }
 
     private var aiDrawerContext: AiDrawerContext {
-        guard let leaf = workspaceManager.focusedPane else {
+        guard let content = workspaceManager.activeContent else {
             return AiDrawerContext(placeholder: "Ask anything…")
         }
 
-        switch leaf.content {
-        case .terminal:
-            return makeTerminalAiDrawerContext(for: leaf.activeTabID)
+        switch content {
         case .document(let file):
-            if file.isBrowser {
-                return makeBrowserAiDrawerContext(for: leaf.id)
-            }
-
             if file.isMail {
                 return makeMailAiDrawerContext()
             }
@@ -1318,59 +1159,6 @@ struct ContentView: View {
 
             return makeDocumentAiDrawerContext(for: file)
         }
-    }
-
-    private func makeTerminalAiDrawerContext(for paneID: UUID) -> AiDrawerContext {
-        let session = loadedLegacyPaneServices?.terminalManager.session(for: paneID)
-        let title = session?.title ?? "Terminal"
-        let workingDirectory = session?.workingDirectory ?? ""
-
-        return AiDrawerContext(
-            placeholder: "Ask about this terminal…",
-            title: title,
-            subtitle: workingDirectory.isEmpty ? nil : workingDirectory,
-            contextProvider: {
-                """
-                Terminal title: \(title)
-                Working directory: \(workingDirectory)
-
-                Note: terminal scrollback is not currently exposed. Answer using the available session metadata.
-                """
-            }
-        )
-    }
-
-    private func makeBrowserAiDrawerContext(for paneID: UUID) -> AiDrawerContext {
-        guard let browserManager = loadedLegacyPaneServices?.browserManager else {
-            return AiDrawerContext(placeholder: "Ask about this page…", title: "Browser")
-        }
-        guard let leaf = workspaceManager.leaf(id: paneID),
-              let selectedTabID = leaf.activeOpenFile?.id,
-              let tab = browserManager.activeTab(in: paneID) else {
-            return AiDrawerContext(placeholder: "Ask about this page…", title: "Browser")
-        }
-
-        let title = tab.displayTitle
-        let urlString = tab.urlString
-
-        return AiDrawerContext(
-            placeholder: "Ask about this page…",
-            title: title,
-            subtitle: urlString.isEmpty ? nil : urlString,
-            contextProvider: {
-                let extractedText = await BrowserAgentService().extractPageContent(
-                    from: paneID,
-                    tabID: selectedTabID,
-                    browserManager: browserManager
-                )
-                return """
-                Browser page title: \(title)
-                URL: \(urlString)
-
-                \(extractedText)
-                """
-            }
-        )
     }
 
     private func makeMailAiDrawerContext() -> AiDrawerContext {
@@ -1445,7 +1233,7 @@ struct ContentView: View {
     }
 
     private func usesImmersivePaneLayout(_ file: OpenFile) -> Bool {
-        file.isMail || file.isCalendar || file.isMeetings || file.isGateway || file.isBrowser
+        file.isMail || file.isCalendar || file.isMeetings || file.isGateway
     }
 
     private func showsPageOptionsMenu(for file: OpenFile) -> Bool {
@@ -1488,7 +1276,6 @@ struct ContentView: View {
             if !appState.showSettings && !shouldRenderGraphView {
                 WorkspaceTabBar(
                     workspaceManager: workspaceManager,
-                    browserManager: loadedLegacyPaneServices?.browserManager,
                     sidebarOpen: shellShowsSidebarPanel,
                     currentView: appState.currentView,
                     recordingPagePath: appState.activeMeetingSession?.meetingPagePath,
@@ -1538,7 +1325,6 @@ struct ContentView: View {
         if appState.showSettings {
             SettingsView(
                 appState: appState,
-                browserManager: loadedLegacyPaneServices?.browserManager,
                 onSwitchWorkspace: { path in switchWorkspaceRoot(to: path) }
             )
                 .background(Container.cardBg)
@@ -1581,13 +1367,6 @@ struct ContentView: View {
         }
     }
 
-    private var activeTabLeadingPadding: CGFloat {
-        guard let activeTab = appState.activeTab else {
-            return ShellZoomMetrics.size(8)
-        }
-        return usesImmersivePaneLayout(activeTab) ? 0 : ShellZoomMetrics.size(8)
-    }
-
     private let shellUsesTopChromeUnderlap = false
     private let usesFullBleedShellLayout = false
 
@@ -1619,7 +1398,7 @@ struct ContentView: View {
     private var paneTreeContent: some View {
         Group {
             if let ws = workspaceManager.activeWorkspace {
-                paneTreeView(for: ws)
+                tabContent(for: ws)
             }
         }
         .environment(\.workspacePath, appState.workspacePath)
@@ -1700,76 +1479,53 @@ struct ContentView: View {
         }
     }
 
-    private func paneTreeView(for workspace: Workspace) -> some View {
-        PaneTreeView(
-            node: workspace.root,
-            workspaceManager: workspaceManager,
-            hasMultiplePanes: workspace.hasMultiplePanes,
-            fileTree: appState.fileTree,
-            documentContentBuilder: { leaf, file in
-                AnyView(self.paneDocumentContent(leaf: leaf, file: file))
-            },
-            terminalContentBuilder: { leaf, _ in
-                AnyView(self.paneTerminalContent(leaf: leaf))
-            },
-            breadcrumbProvider: { file in
-                self.breadcrumbs(for: file)
-            },
-            onBreadcrumbNavigate: { item, paneId in
-                self.navigateToBreadcrumb(item, inPane: paneId)
+    private func tabContent(for workspace: Workspace) -> some View {
+        TabContentView(
+            content: workspace.content,
+            documentContentBuilder: { file in
+                AnyView(self.documentContent(for: file))
             },
             blockDocumentLookup: { tabId in
                 self.blockDocuments[tabId]
-            },
-            paneActions: paneActions
-        )
-        .environment(\.paneReplaceWarningId, paneReplaceWarningId)
-    }
-
-    private var paneActions: PaneActions {
-        PaneActions(
-            createPaneTab: createPaneTab(in:),
-            closePaneTab: closePaneTab(in:tabId:),
-            closePane: closePane(_:),
-            closeOtherPanes: closeOtherPanes(keeping:)
+            }
         )
     }
 
-    // MARK: - Pane Document Content
+    // MARK: - Tab Document Content
 
-    /// Renders document content for a single pane leaf. Handles breadcrumbs, options menu,
+    /// Renders a tab's document content. Handles breadcrumbs, options menu,
     /// and routes to the appropriate view based on the OpenFile's TabKind.
     @ViewBuilder
-    private func paneDocumentContent(leaf: PaneNode.Leaf, file: OpenFile) -> some View {
+    private func documentContent(for file: OpenFile) -> some View {
         VStack(spacing: 0) {
             if showsPageOptionsMenu(for: file) {
-                documentTopChromeBar(for: file, in: leaf)
+                documentTopChromeBar(for: file)
             }
 
             if file.path.contains("/.claude/skills/") {
                 skillFileBanner(path: file.path)
             }
 
-            paneContentRouting(leaf: leaf, file: file)
+            tabContentRouting(file: file)
         }
-        .padding(.leading, paneLeadingPadding(for: file))
     }
 
-    private func documentTopChromeBar(for file: OpenFile, in leaf: PaneNode.Leaf) -> some View {
-        let pageOptionsOpen = pageOptionsMenuPaneId == leaf.id
-        let pageOptionsActive = hoveredPageOptionsPaneId == leaf.id || pageOptionsOpen
+    private func documentTopChromeBar(for file: OpenFile) -> some View {
+        let tabId = file.id
+        let pageOptionsOpen = pageOptionsMenuPaneId == tabId
+        let pageOptionsActive = hoveredPageOptionsPaneId == tabId || pageOptionsOpen
 
         return HStack(spacing: ShellZoomMetrics.size(10)) {
             documentBreadcrumbTrail(
                 items: breadcrumbs(for: file),
                 fallbackFile: file,
-                onNavigate: { item in navigateToBreadcrumb(item, inPane: leaf.id) }
+                onNavigate: { item in navigateToBreadcrumb(item) }
             )
 
             Spacer(minLength: ShellZoomMetrics.size(12))
 
             Button {
-                togglePageOptionsMenu(for: leaf.id)
+                togglePageOptionsMenu(for: tabId)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(ShellZoomMetrics.font(Typography.bodySmall, weight: .semibold))
@@ -1791,15 +1547,15 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .onHover { isHovered in
                 if isHovered {
-                    hoveredPageOptionsPaneId = leaf.id
-                } else if hoveredPageOptionsPaneId == leaf.id {
+                    hoveredPageOptionsPaneId = tabId
+                } else if hoveredPageOptionsPaneId == tabId {
                     hoveredPageOptionsPaneId = nil
                 }
             }
             .help("Page options")
             .accessibilityLabel("Page options")
             .animation(.easeInOut(duration: 0.12), value: pageOptionsActive)
-            .floatingPopover(isPresented: pageOptionsMenuBinding(for: leaf.id)) {
+            .floatingPopover(isPresented: pageOptionsMenuBinding(for: tabId)) {
                 if file.isDatabaseRow {
                     databaseRowOptionsMenu(for: file)
                 } else if let doc = blockDocuments[file.id] {
@@ -1908,78 +1664,30 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
     private func documentChromeIconView(_ icon: String) -> some View {
-        if icon.hasPrefix("sf:") {
-            Image(systemName: String(icon.dropFirst(3)))
-                .font(ShellZoomMetrics.font(Typography.caption))
-        } else if icon.hasPrefix("custom:") {
-            if let nsImage = NSImage(contentsOfFile: String(icon.dropFirst(7))) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .clipShape(.rect(cornerRadius: ShellZoomMetrics.size(3)))
-            }
-        } else if icon.unicodeScalars.first?.properties.isEmoji == true {
-            Text(icon)
-                .font(ShellZoomMetrics.font(Typography.caption))
-        } else {
+        PageIconView(
+            icon: icon,
+            imageSize: ShellZoomMetrics.size(14),
+            symbolFont: ShellZoomMetrics.font(Typography.caption),
+            emojiFont: ShellZoomMetrics.font(Typography.caption),
+            cornerRadius: ShellZoomMetrics.size(3)
+        ) {
             Image(systemName: icon)
                 .font(ShellZoomMetrics.font(Typography.caption))
         }
     }
 
-    private func paneLeadingPadding(for file: OpenFile) -> CGFloat {
-        usesImmersivePaneLayout(file) ? 0 : ShellZoomMetrics.size(8)
-    }
-
-    @ViewBuilder
-    private func paneTerminalContent(leaf: PaneNode.Leaf) -> some View {
-        if !BugbookFeatureGate.legacyPanesEnabled {
-            Color.clear
-                .task { openDailyNote() }
-        } else {
-            let sessionID = leaf.activeTabID
-            if let session = terminalManager.session(for: sessionID) {
-                TerminalPaneView(session: session, paneId: leaf.id, workspaceManager: workspaceManager)
-                    .id(sessionID)
-            } else {
-                Color.fallbackEditorBg
-                    .onAppear {
-                        terminalManager.createSession(
-                            id: sessionID,
-                            workingDirectory: appState.workspacePath
-                        )
-                    }
-            }
-        }
-    }
-
-    /// Replace the focused pane's content with the given PaneContent.
-    /// Guards against replacing a live terminal — requires double-action confirmation.
-    private func openContentInFocusedPane(_ content: PaneContent) {
+    /// Replace the active tab's content with the given PaneContent.
+    private func openContentInActiveTab(_ content: PaneContent) {
         guard BugbookFeatureGate.allowsPaneContent(content) else { return }
-        guard let leaf = workspaceManager.activeWorkspace?.focusedLeaf else { return }
-        let paneId = leaf.id
-        let activeTabId = leaf.activeTabID
-
-        // Guard: if focused pane is a live terminal, require double-action
-        if isTerminalAlive(tabId: activeTabId) {
-            if paneReplaceWarningId == paneId {
-                clearPaneReplaceWarning()
-            } else {
-                setPaneReplaceWarning(paneId: paneId)
-                return
-            }
-        }
-
-        replacePaneContent(paneId: paneId, with: content)
+        replaceActiveTabContent(with: content)
     }
 
-    private func openOrFocusPane(_ content: PaneContent) {
+    private func openOrFocusTab(_ content: PaneContent) {
         guard BugbookFeatureGate.allowsPaneContent(content) else { return }
-        if let paneID = matchingPaneID(for: content) {
-            workspaceManager.setFocusedPane(id: paneID)
+        if let index = matchingTabIndex(for: content) {
+            workspaceManager.switchWorkspace(to: index)
+            updateSidebarContextType()
             return
         }
 
@@ -1988,131 +1696,39 @@ struct ContentView: View {
             return
         }
 
-        if workspace.allLeaves.count == 1,
-           let leaf = workspace.focusedLeaf,
-           isReplaceablePlaceholderPane(leaf) {
-            replacePaneContent(paneId: leaf.id, with: content)
-            workspaceManager.setFocusedPane(id: leaf.id)
+        if workspace.openFile?.isEmptyTab == true {
+            replaceActiveTabContent(with: content)
             return
         }
 
         workspaceManager.addWorkspaceWith(content: content)
     }
 
-    private func matchingPaneID(for content: PaneContent) -> UUID? {
-        guard let workspace = workspaceManager.activeWorkspace else { return nil }
-        return workspace.allLeaves.first { leaf in
-            paneContent(leaf.content, matches: content)
-        }?.id
+    private func matchingTabIndex(for content: PaneContent) -> Int? {
+        workspaceManager.workspaces.firstIndex { workspace in
+            tabContent(workspace.content, matches: content)
+        }
     }
 
-    private func paneContent(_ existing: PaneContent, matches target: PaneContent) -> Bool {
+    private func tabContent(_ existing: PaneContent, matches target: PaneContent) -> Bool {
         switch (existing, target) {
-        case (.terminal, .terminal):
-            return false  // Each terminal gets its own workspace — no reuse
         case let (.document(file), .document(targetFile)):
             return file.kind == targetFile.kind
-        default:
-            return false
         }
     }
 
-    private func isReplaceablePlaceholderPane(_ leaf: PaneNode.Leaf) -> Bool {
-        switch leaf.content {
-        case .terminal:
-            return false
-        case .document(let file):
-            return file.isEmptyTab
-        }
-    }
-
-    private func replacePaneContent(paneId: UUID, with content: PaneContent) {
+    private func replaceActiveTabContent(with content: PaneContent) {
         guard BugbookFeatureGate.allowsPaneContent(content) else { return }
-        guard let leaf = workspaceManager.leaf(id: paneId) else { return }
-        cleanupPaneTabResources(paneId: paneId, tabId: leaf.activeTabID)
-        workspaceManager.updatePaneContent(
-            paneId: paneId,
-            content: content.reidentified(as: leaf.activeTabID)
-        )
+        guard let currentTabId = workspaceManager.activeTabID else { return }
+        cleanupTabDocuments(currentTabId)
+        workspaceManager.updateActiveContent(content.reidentified(as: currentTabId))
         updateSidebarContextType()
     }
 
-    private func cleanupPaneTabResources(paneId: UUID, tabId: UUID) {
-        guard let leaf = workspaceManager.leaf(id: paneId),
-              let content = leaf.tabs.first(where: { $0.id == tabId }) else { return }
-
-        switch content {
-        case .terminal:
-            loadedLegacyPaneServices?.terminalManager.closeSession(tabId)
-        case .document(let file):
-            if file.isBrowser {
-                loadedLegacyPaneServices?.browserManager.discardTabResources(tabId, in: paneId)
-            } else {
-                cleanupTabDocuments(tabId)
-            }
-        }
-    }
-
-    private func cleanupPaneResources(_ paneId: UUID) {
-        guard let leaf = workspaceManager.leaf(id: paneId) else { return }
-        for content in leaf.tabs {
-            switch content {
-            case .terminal(let sessionID):
-                loadedLegacyPaneServices?.terminalManager.closeSession(sessionID)
-            case .document(let file):
-                if file.isBrowser {
-                    loadedLegacyPaneServices?.browserManager.discardTabResources(file.id, in: paneId)
-                } else {
-                    cleanupTabDocuments(file.id)
-                }
-            }
-        }
-        loadedLegacyPaneServices?.browserManager.closeSession(paneId)
-    }
-
-    private func createPaneTab(in leaf: PaneNode.Leaf) {
-        guard let newContent = leaf.activeContent.defaultNewPaneTab() else { return }
-        guard BugbookFeatureGate.allowsPaneContent(newContent) else { return }
-        let insertedTabId = workspaceManager.addPaneTab(to: leaf.id, content: newContent)
-        if newContent.isBrowser, let insertedTabId, BugbookFeatureGate.shouldInitializeLegacyServices {
-            _ = browserManager.ensurePage(for: leaf.id, tabID: insertedTabId)
-        }
-        updateSidebarContextType()
-    }
-
-    private func closePaneTab(in leaf: PaneNode.Leaf, tabId: UUID) {
-        cleanupPaneTabResources(paneId: leaf.id, tabId: tabId)
-        _ = workspaceManager.closePaneTab(paneId: leaf.id, tabId: tabId)
-        updateSidebarContextType()
-    }
-
-    private func closePane(_ leaf: PaneNode.Leaf) {
-        cleanupPaneResources(leaf.id)
-        workspaceManager.closePane(id: leaf.id)
-        updateSidebarContextType()
-    }
-
-    private func closeOtherPanes(keeping leaf: PaneNode.Leaf) {
-        guard let workspace = workspaceManager.activeWorkspace else { return }
-        for otherLeaf in workspace.allLeaves where otherLeaf.id != leaf.id {
-            cleanupPaneResources(otherLeaf.id)
-        }
-        workspaceManager.keepOnlyPane(id: leaf.id)
-        updateSidebarContextType()
-    }
-
-    private func closeActiveWorkspace() {
-        guard let workspace = workspaceManager.activeWorkspace else { return }
-        for leaf in workspace.allLeaves {
-            cleanupPaneResources(leaf.id)
-        }
-        workspaceManager.closeWorkspace(at: workspaceManager.activeWorkspaceIndex)
-        updateSidebarContextType()
-    }
-
-    private func shouldAllowClosingFocusedTab(in leaf: PaneNode.Leaf) -> Bool {
+    private func shouldAllowClosingActiveTab() -> Bool {
         guard let session = appState.activeMeetingSession,
-              let doc = blockDocuments[leaf.activeTabID],
+              let tabId = workspaceManager.activeTabID,
+              let doc = blockDocuments[tabId],
               doc.filePath == session.meetingPagePath else {
             return true
         }
@@ -2128,47 +1744,26 @@ struct ContentView: View {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    private func closeFocusedPaneTabOrWorkspace() {
-        guard let leaf = workspaceManager.focusedPane else { return }
-        guard shouldAllowClosingFocusedTab(in: leaf) else { return }
-
-        if leaf.tabs.count > 1 {
-            closePaneTab(in: leaf, tabId: leaf.activeTabID)
-        } else {
-            closePane(leaf)
-        }
-    }
-
-    private func reopenClosedPaneItem() {
-        guard let reopenedTabID = workspaceManager.reopenLastClosedItem() else { return }
-        if let leaf = workspaceManager.leaf(containingTabId: reopenedTabID),
-           let file = leaf.tabs.first(where: { $0.id == reopenedTabID })?.openFile,
-           file.isBrowser,
-           BugbookFeatureGate.shouldInitializeLegacyServices {
-            _ = browserManager.ensurePage(for: leaf.id, tabID: reopenedTabID)
-        }
+    private func closeActiveTab() {
+        guard let tabId = workspaceManager.activeTabID else { return }
+        guard shouldAllowClosingActiveTab() else { return }
+        cleanupTabDocuments(tabId)
+        workspaceManager.closeWorkspace(at: workspaceManager.activeWorkspaceIndex)
         updateSidebarContextType()
     }
 
-    private func cycleFocusedPaneTabs(step: Int) {
-        guard let leaf = workspaceManager.focusedPane else { return }
-        workspaceManager.cyclePaneTabs(in: leaf.id, step: step)
+    private func reopenClosedTab() {
+        guard workspaceManager.reopenLastClosedItem() != nil else { return }
         updateSidebarContextType()
-    }
-
-    private func isEditorDocumentPane(_ leaf: PaneNode.Leaf) -> Bool {
-        guard case .document(let file) = leaf.content else { return false }
-        return isDocumentEditorFile(file)
-    }
-
-    private func nearestEditorDocumentLeaf(from paneId: UUID) -> PaneNode.Leaf? {
-        guard let workspace = workspaceManager.activeWorkspace else { return nil }
-        return workspace.allLeaves.first { $0.id != paneId && isEditorDocumentPane($0) }
+        // Reopened tabs have no loaded document yet — load it now so the tab
+        // doesn't render blank (the index onChange may not fire if the value
+        // didn't change).
+        ensureActiveTabDocumentLoaded()
     }
 
     /// Routes a pane's OpenFile to the correct content view based on its TabKind.
     @ViewBuilder
-    private func paneContentRouting(leaf: PaneNode.Leaf, file: OpenFile) -> some View {
+    private func tabContentRouting(file: OpenFile) -> some View {
         if file.isEmptyTab {
             Color.clear
                 .task {
@@ -2185,7 +1780,7 @@ struct ContentView: View {
                 onTitleChange: { title in
                     updateDatabaseRowTabTitle(tabId: file.id, title: title)
                 },
-                fullWidth: databaseRowFullWidth[leaf.id, default: false]
+                fullWidth: databaseRowFullWidth[file.id, default: false]
             )
             .id(file.id)
         } else if file.isMeetings, !BugbookFeatureGate.legacyPanesEnabled {
@@ -2197,7 +1792,7 @@ struct ContentView: View {
         } else if let doc = blockDocuments[file.id], doc.isMeetingPage, !doc.isCompletedMeetingPage {
             meetingPageView(for: file, document: doc)
         } else if isLegacyPaneFile(file), BugbookFeatureGate.legacyPanesEnabled {
-            legacyPaneContentRouting(leaf: leaf, file: file)
+            legacyPaneContentRouting(file: file)
         } else if isLegacyPaneFile(file) {
             Color.clear
                 .task { openDailyNote() }
@@ -2210,7 +1805,6 @@ struct ContentView: View {
         file.isMail ||
             file.isCalendar ||
             file.isMeetings ||
-            file.isBrowser ||
             file.isGraphView ||
             file.isSkill ||
             file.isChat ||
@@ -2218,7 +1812,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func legacyPaneContentRouting(leaf: PaneNode.Leaf, file: OpenFile) -> some View {
+    private func legacyPaneContentRouting(file: OpenFile) -> some View {
         if file.isMail {
             MailPaneView(
                 appState: appState,
@@ -2237,22 +1831,6 @@ struct ContentView: View {
             )
         } else if file.isMeetings {
             meetingsPaneView()
-        } else if file.isBrowser {
-            BrowserPaneView(
-                leaf: leaf,
-                paneID: leaf.id,
-                session: browserManager.session(for: leaf.id),
-                appState: appState,
-                fileTree: appState.fileTree,
-                isSinglePane: !(workspaceManager.activeWorkspace?.hasMultiplePanes ?? false),
-                browserManager: browserManager,
-                workspaceManager: workspaceManager,
-                fileSystem: fileSystem,
-                aiService: legacyAiService,
-                onOpenBugbookEntry: { entry in
-                    navigateToEntryInPane(entry)
-                }
-            )
         } else if file.isGraphView {
             if let workspace = appState.workspacePath {
                 GraphView(
@@ -2282,15 +1860,13 @@ struct ContentView: View {
                 onOpenGatewayLink: { link in
                     switch link {
                     case .calendar:
-                        openContentInFocusedPane(.calendarDocument())
+                        openContentInActiveTab(.calendarDocument())
                     case .graph:
-                        openContentInFocusedPane(.graphDocument())
+                        openContentInActiveTab(.graphDocument())
                     case .meetings:
-                        openContentInFocusedPane(.meetingsDocument())
+                        openContentInActiveTab(.meetingsDocument())
                     case .database(let path):
                         navigateToFilePath(path)
-                    case .terminal:
-                        openContentInFocusedPane(.terminal())
                     }
                 }
             )
@@ -2304,7 +1880,13 @@ struct ContentView: View {
     @ViewBuilder
     private func editorView(for tab: OpenFile) -> some View {
         if let document = blockDocuments[tab.id] {
+            // Identity-keyed per tab (matching DatabaseRowFullPageView's
+            // `.id(file.id)`) so switching tabs builds a fresh editor tree
+            // instead of diffing one document's views into another — the
+            // cross-document reuse intermittently rendered the previous
+            // tab's content for a few seconds after a switch.
             editorDocumentView(document)
+                .id(tab.id)
         } else {
             editorLoadingView()
         }
@@ -2456,9 +2038,7 @@ struct ContentView: View {
     private func updateDocumentIcon(_ newIcon: String?, document: BlockDocument) {
         document.icon = newIcon
         markActiveEditorTabDirty()
-        if let workspace = workspaceManager.activeWorkspace,
-           let leaf = workspace.focusedLeaf,
-           case .document(let openFile) = leaf.content {
+        if let openFile = workspaceManager.focusedOpenFile {
             workspaceManager.updateOpenFile(tabId: openFile.id, persist: false) { file in
                 file.icon = newIcon
             }
@@ -2779,27 +2359,6 @@ struct ContentView: View {
         }
     }
 
-    private func applyTerminalColorScheme(_ mode: TerminalColorSchemeMode) {
-        let light = appState.settings.terminalLightTheme
-        let dark = appState.settings.terminalDarkTheme
-        if !light.isEmpty || !dark.isEmpty {
-            // Custom themes selected — rebuild config with theme overlay
-            terminalManager.applyTheme(lightTheme: light, darkTheme: dark, colorScheme: mode)
-        } else {
-            // No custom themes — just set color scheme hint
-            // (uses whatever theme is in ~/.config/ghostty/config)
-            let scheme: ghostty_color_scheme_e
-            switch mode {
-            case .light: scheme = GHOSTTY_COLOR_SCHEME_LIGHT
-            case .dark: scheme = GHOSTTY_COLOR_SCHEME_DARK
-            case .system:
-                let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                scheme = isDark ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT
-            }
-            terminalManager.applyColorScheme(scheme)
-        }
-    }
-
     // MARK: - Formatting Toolbar
 
     private func updateFormattingPanel(rect: CGRect?) {
@@ -2890,21 +2449,17 @@ struct ContentView: View {
 
         let cmdHeld = NSEvent.modifierFlags.contains(.command)
         if cmdHeld {
-            // Cmd+click: split the focused pane and open in the new split
-            let paneId = UUID()
-            let file = makeOpenFile(for: entry, id: paneId)
-            if let newPaneId = workspaceManager.splitFocusedPane(axis: .horizontal, newContent: .document(openFile: file)) {
-                loadFileContentForPane(entry: entry, tabId: newPaneId)
-            }
+            // Cmd+click: open in a new tab
+            openEntryInNewWorkspaceTab(entry)
         } else {
-            // Normal click: open in the focused pane (or nearest document pane)
-            navigateToEntryInPane(entry)
+            // Normal click: open in the active tab
+            navigateToEntryInActiveTab(entry)
         }
     }
 
-    // MARK: - Pane Navigation Helpers
+    // MARK: - Tab Navigation Helpers
 
-    /// Create an OpenFile from a FileEntry with a specific UUID (for pane leaf identity).
+    /// Create an OpenFile from a FileEntry with a specific UUID (the tab identity).
     private func makeOpenFile(for entry: FileEntry, id: UUID) -> OpenFile {
         let history = entry.path.isEmpty ? [] : [entry.path]
         let historyIndex = history.isEmpty ? -1 : 0
@@ -2923,90 +2478,34 @@ struct ContentView: View {
         )
     }
 
-    /// Navigate to a file entry in the appropriate pane.
-    /// Uses the focused pane if it's a document pane, otherwise finds the nearest document pane.
-    private func navigateToEntryInPane(_ entry: FileEntry, preferExistingTab: Bool = true) {
+    /// Navigate to a file entry: replace the active tab's document (or switch
+    /// to an existing tab already showing the file).
+    private func navigateToEntryInActiveTab(_ entry: FileEntry, preferExistingTab: Bool = true) {
         appState.currentView = .editor
         appState.showSettings = false
 
-        guard let ws = workspaceManager.activeWorkspace else { return }
-
-        let focusedPaneId = ws.focusedPaneId
-        let focusedTabId = ws.focusedLeaf?.activeTabID
-        // Guard: if focused pane is a live terminal, warn before replacing it
-        if let focusedTabId, isTerminalAlive(tabId: focusedTabId) {
-            if paneReplaceWarningId == focusedPaneId {
-                // Second press within timeout — proceed: close terminal, replace in place
-                clearPaneReplaceWarning()
-                replaceEntryInPane(entry, paneId: focusedPaneId, preferExistingTab: preferExistingTab)
-                return
-            } else {
-                // First press — show amber warning on the terminal pane
-                setPaneReplaceWarning(paneId: focusedPaneId)
-                return
-            }
-        }
-
-        // Determine target pane (non-terminal path)
-        let targetPaneId: UUID
-        if let focusedLeaf = workspaceManager.focusedPane, isEditorDocumentPane(focusedLeaf) {
-            targetPaneId = focusedLeaf.id
-        } else if let nearestDoc = nearestEditorDocumentLeaf(from: focusedPaneId) {
-            targetPaneId = nearestDoc.id
-        } else {
-            targetPaneId = focusedPaneId
-        }
-
-        navigateToEntryInPane(entry, paneId: targetPaneId, preferExistingTab: preferExistingTab)
-    }
-
-    private func navigateToEntryInPane(
-        _ entry: FileEntry,
-        paneId targetPaneId: UUID,
-        preferExistingTab: Bool = true
-    ) {
-        appState.currentView = .editor
-        appState.showSettings = false
-
-        guard let targetLeaf = workspaceManager.leaf(id: targetPaneId) else { return }
-
-        if let currentFile = targetLeaf.activeOpenFile, currentFile.isDirty {
+        if let currentFile = workspaceManager.focusedOpenFile, currentFile.isDirty {
             performSave(tabId: currentFile.id)
         }
 
-        let targetTabId = targetLeaf.activeTabID
-        if isTerminalAlive(tabId: targetTabId) {
-            if paneReplaceWarningId == targetPaneId {
-                clearPaneReplaceWarning()
-            } else {
-                setPaneReplaceWarning(paneId: targetPaneId)
-                return
-            }
+        let willReuseExistingTab = preferExistingTab && workspaceManager.workspaces.contains {
+            $0.openFile?.path == entry.path
         }
 
-        replaceEntryInPane(entry, paneId: targetPaneId, preferExistingTab: preferExistingTab)
-    }
-
-    private func replaceEntryInPane(_ entry: FileEntry, paneId targetPaneId: UUID, preferExistingTab: Bool) {
-        let willReuseExistingTab = preferExistingTab && (workspaceManager.activeWorkspace?.allLeaves.contains { leaf in
-            leaf.tabs.compactMap(\.openFile).contains { $0.path == entry.path }
-        } == true)
-
         if !willReuseExistingTab,
-           let targetTabId = workspaceManager.leaf(id: targetPaneId)?.activeTabID {
-            cleanupPaneTabResources(paneId: targetPaneId, tabId: targetTabId)
+           let currentTabId = workspaceManager.activeTabID {
+            cleanupTabDocuments(currentTabId)
         }
 
         let handledWithoutLoad = appState.openFileReplacingCurrentTab(
             entry,
             workspaceManager: workspaceManager,
-            paneId: targetPaneId,
             pushHistory: true,
             preferExistingTab: preferExistingTab
         )
         updateSidebarContextType()
 
-        if let updatedTabId = workspaceManager.focusedPaneTabID {
+        if let updatedTabId = workspaceManager.activeTabID {
             if handledWithoutLoad {
                 loadFileContentForPaneIfMissing(entry: entry, tabId: updatedTabId)
             } else {
@@ -3020,38 +2519,14 @@ struct ContentView: View {
         loadFileContentForPane(entry: entry, tabId: tabId)
     }
 
-    /// Check if a pane has an active terminal session.
-    private func isTerminalAlive(tabId: UUID) -> Bool {
-        guard let session = loadedLegacyPaneServices?.terminalManager.session(for: tabId) else { return false }
-        return session.isAlive
-    }
-
-    /// Set the amber warning on a pane's chrome bar. Auto-clears after 2 seconds.
-    private func setPaneReplaceWarning(paneId: UUID) {
-        paneReplaceWarningTask?.cancel()
-        paneReplaceWarningId = paneId
-        paneReplaceWarningTask = Task {
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            await MainActor.run { clearPaneReplaceWarning() }
-        }
-    }
-
-    private func clearPaneReplaceWarning() {
-        paneReplaceWarningId = nil
-        paneReplaceWarningTask?.cancel()
-        paneReplaceWarningTask = nil
-    }
-
     /// Open a file entry in a new workspace tab (used by Cmd+K new-tab mode).
     private func openEntryInNewWorkspaceTab(_ entry: FileEntry) {
         appState.currentView = .editor
         appState.showSettings = false
 
-        let paneId = UUID()
-        let file = makeOpenFile(for: entry, id: paneId)
+        let file = makeOpenFile(for: entry, id: UUID())
         workspaceManager.addWorkspaceWith(content: .document(openFile: file))
-        if let actualTabId = workspaceManager.activeWorkspace?.focusedLeaf?.activeTabID {
+        if let actualTabId = workspaceManager.activeTabID {
             loadFileContentForPane(entry: entry, tabId: actualTabId)
         }
     }
@@ -3064,7 +2539,7 @@ struct ContentView: View {
     /// Retries up to ~5s, then opens anyway so a buffered file is never lost.
     private func drainPendingExternalFiles(attempt: Int = 0) {
         guard !AppDelegate.peekPendingExternalFilePaths().isEmpty else { return }
-        let ready = (workspaceManager.focusedPane != nil && launchNavigationSettled) || attempt >= 25
+        let ready = (workspaceManager.activeWorkspace != nil && launchNavigationSettled) || attempt >= 25
         guard ready else {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -3091,12 +2566,8 @@ struct ContentView: View {
         appState.currentView = .editor
         appState.showSettings = false
 
-        // Already open in a workspace — switch to that workspace instead of reopening.
-        if let existingIndex = workspaceManager.workspaces.firstIndex(where: { ws in
-            ws.allLeaves.contains { leaf in
-                leaf.tabs.contains { $0.openFile?.path == path }
-            }
-        }) {
+        // Already open in a tab — switch to it instead of reopening.
+        if let existingIndex = workspaceManager.workspaces.firstIndex(where: { $0.openFile?.path == path }) {
             workspaceManager.switchWorkspace(to: existingIndex)
             return
         }
@@ -3107,7 +2578,7 @@ struct ContentView: View {
         var file = makeOpenFile(for: entry, id: UUID())
         file.isExternal = true
         workspaceManager.addWorkspaceWith(content: .document(openFile: file))
-        if let actualTabId = workspaceManager.activeWorkspace?.focusedLeaf?.activeTabID {
+        if let actualTabId = workspaceManager.activeTabID {
             loadFileContentForPane(entry: entry, tabId: actualTabId)
         }
         updateSidebarContextType()
@@ -3164,11 +2635,9 @@ struct ContentView: View {
     private func openLauncherFile(_ entry: FileEntry, destination: CommandPaletteDestination) {
         switch destination {
         case .inPlace:
-            navigateToEntryInPane(entry, preferExistingTab: false)
+            navigateToEntryInActiveTab(entry, preferExistingTab: false)
         case .newWorkspaceTab:
             openEntryInNewWorkspaceTab(entry)
-        case .splitRight:
-            splitLauncherFileRight(entry)
         }
     }
 
@@ -3188,41 +2657,18 @@ struct ContentView: View {
         destination: CommandPaletteDestination
     ) {
         guard BugbookFeatureGate.allowsPaneContent(reference.content) else { return }
-        switch destination {
-        case .inPlace, .newWorkspaceTab:
-            workspaceManager.focusPaneTab(
-                workspaceIndex: reference.workspaceIndex,
-                paneID: reference.paneID,
-                tabID: reference.tabID
-            )
-            updateSidebarContextType()
-        case .splitRight:
-            _ = workspaceManager.splitFocusedPane(axis: .horizontal, newContent: reference.content)
-            updateSidebarContextType()
-        }
+        workspaceManager.switchWorkspace(to: reference.workspaceIndex)
+        updateSidebarContextType()
     }
 
     private func openLauncherContent(_ content: PaneContent, destination: CommandPaletteDestination) {
         guard BugbookFeatureGate.allowsPaneContent(content) else { return }
         switch destination {
         case .inPlace:
-            openContentInFocusedPane(content)
+            openContentInActiveTab(content)
         case .newWorkspaceTab:
             workspaceManager.addWorkspaceWith(content: content)
-        case .splitRight:
-            _ = workspaceManager.splitFocusedPane(axis: .horizontal, newContent: content)
         }
-        updateSidebarContextType()
-    }
-
-    private func splitLauncherFileRight(_ entry: FileEntry) {
-        let tabId = UUID()
-        let content = PaneContent.document(openFile: makeOpenFile(for: entry, id: tabId))
-        guard let newLeafId = workspaceManager.splitFocusedPane(axis: .horizontal, newContent: content),
-              let insertedTabId = workspaceManager.leaf(id: newLeafId)?.activeTabID else {
-            return
-        }
-        loadFileContentForPane(entry: entry, tabId: insertedTabId)
         updateSidebarContextType()
     }
 
@@ -3245,13 +2691,12 @@ struct ContentView: View {
         if request.inNewTab {
             openEntryInNewWorkspaceTab(request.entry)
         } else {
-            navigateToEntryInPane(request.entry)
+            navigateToEntryInActiveTab(request.entry)
         }
         if let query = request.searchQuery {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                guard let ws = workspaceManager.activeWorkspace,
-                      let focusedLeaf = ws.focusedLeaf,
-                      let doc = blockDocuments[focusedLeaf.activeTabID] else { return }
+                guard let tabId = workspaceManager.activeTabID,
+                      let doc = blockDocuments[tabId] else { return }
                 let lowerQuery = query.lowercased()
                 if let block = doc.blocks.first(where: {
                     $0.text.lowercased().contains(lowerQuery)
@@ -3273,7 +2718,6 @@ struct ContentView: View {
               !entry.isCalendar,
               !entry.isMeetings,
               !entry.isGateway,
-              !entry.isBrowser,
               !entry.isChat,
               !entry.isGraphView else { return }
         let signpostState = Log.signpost.beginInterval("loadFileContent")
@@ -3342,40 +2786,18 @@ struct ContentView: View {
         appState.showSettings = true
     }
 
+    /// Pane-aware navigation — the legacy openTabs body created tabs the pane
+    /// UI never rendered (orphaned template pages, no-op row "Open full page").
     private func navigateToEntry(
         _ entry: FileEntry,
         inNewTab: Bool = false,
         preferExistingTab: Bool = true
     ) {
-        appState.currentView = .editor
-        appState.showSettings = false
-
-        if let activeTab = appState.activeTab, activeTab.isDirty {
-            performSave(tabId: activeTab.id)
-        }
-
         if inNewTab {
-            appState.openFileInNewTab(entry)
-            loadFileContent(for: entry)
+            openEntryInNewWorkspaceTab(entry)
             return
         }
-
-        let switchedToExisting = appState.openFileReplacingCurrentTab(
-            entry,
-            pushHistory: true,
-            preferExistingTab: preferExistingTab
-        )
-        if switchedToExisting {
-            loadFileContentIfMissing(for: entry)
-        } else {
-            loadFileContent(for: entry)
-        }
-    }
-
-    private func loadFileContentIfMissing(for entry: FileEntry) {
-        guard let tabId = appState.openTabs.first(where: { $0.path == entry.path })?.id,
-              blockDocuments[tabId] == nil else { return }
-        loadFileContent(for: entry)
+        navigateToEntryInActiveTab(entry, preferExistingTab: preferExistingTab)
     }
 
     private func openDatabaseRowPage(
@@ -3440,16 +2862,10 @@ struct ContentView: View {
         }
     }
 
-    private func navigateToBreadcrumb(_ item: BreadcrumbItem, inPane paneId: UUID? = nil) {
+    private func navigateToBreadcrumb(_ item: BreadcrumbItem) {
         guard let entry = breadcrumbEntry(for: item) else { return }
-
-        if let paneId {
-            guard workspaceManager.leaf(id: paneId)?.activeOpenFile?.path != entry.path else { return }
-            navigateToEntryInPane(entry, paneId: paneId, preferExistingTab: false)
-        } else {
-            guard workspaceManager.focusedOpenFile?.path != entry.path else { return }
-            navigateToEntryInPane(entry, preferExistingTab: false)
-        }
+        guard workspaceManager.focusedOpenFile?.path != entry.path else { return }
+        navigateToEntryInActiveTab(entry, preferExistingTab: false)
     }
 
     private func breadcrumbEntry(for item: BreadcrumbItem) -> FileEntry? {
@@ -3500,9 +2916,6 @@ struct ContentView: View {
     private func loadAppSettings() {
         appState.settings = appSettingsStore.load()
         appState.selectedSettingsTab = BugbookFeatureGate.normalizedSettingsTab(appState.selectedSettingsTab)
-        guard BugbookFeatureGate.shouldInitializeLegacyServices else { return }
-        browserManager.setHistoryEnabled(appState.settings.browserHistoryEnabled)
-        browserManager.configureExtensions(appState.settings.browserExtensionPaths)
     }
 
     private func migrateLegacyWorkspace(_ legacyWorkspace: FileSystemService.LegacyWorkspace) {
@@ -3526,8 +2939,12 @@ struct ContentView: View {
         let configuredWorkspacePath = appState.settings.resolvedNotesFolderPath()
         let usesConfiguredWorkspace = !configuredWorkspacePath.isEmpty
         let workspacePath = usesConfiguredWorkspace ? configuredWorkspacePath : fileSystem.defaultWorkspacePath()
-        if !FileManager.default.fileExists(atPath: workspacePath) {
-            try? FileManager.default.createDirectory(atPath: workspacePath, withIntermediateDirectories: true)
+        do {
+            try WorkspaceResolver.ensureWorkspaceDirectoryExists(at: workspacePath)
+        } catch {
+            // Startup continues; refreshFileTree publishes a truthful empty
+            // tree for the unusable workspace instead of failing silently.
+            Log.fileSystem.error("Failed to create workspace directory at \(workspacePath): \(error.localizedDescription)")
         }
         fileSystem.setWorkspace(workspacePath)
         scheduleTrashPurgeIfNeeded(for: workspacePath)
@@ -3550,20 +2967,11 @@ struct ContentView: View {
                 workspaceManager.workspaces = bootstrap.workspaces
                 workspaceManager.activeWorkspaceIndex = min(bootstrap.activeWorkspaceIndex, bootstrap.workspaces.count - 1)
                 workspaceManager.sanitizeForCurrentMode()
-                if BugbookFeatureGate.shouldInitializeLegacyServices {
-                    browserManager.bind(workspaceManager: workspaceManager)
-                    for (paneID, snapshot) in bootstrap.browserSnapshots {
-                        browserManager.restoreSessionSnapshot(snapshot, for: paneID)
-                    }
-                }
             }
         } else {
             workspaceManager.restoreOrCreateDefault()
         }
         workspaceManager.sanitizeForCurrentMode()
-        if BugbookFeatureGate.shouldInitializeLegacyServices {
-            browserManager.bind(workspaceManager: workspaceManager)
-        }
         restoreWorkspaceDocumentsForCurrentModeIfNeeded()
 
         startWorkspaceWatcher(path: workspacePath)
@@ -3608,8 +3016,18 @@ struct ContentView: View {
     private func switchWorkspaceRoot(to path: String) {
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { return }
-        if !FileManager.default.fileExists(atPath: trimmedPath) {
-            try? FileManager.default.createDirectory(atPath: trimmedPath, withIntermediateDirectories: true)
+        do {
+            try WorkspaceResolver.ensureWorkspaceDirectoryExists(at: trimmedPath)
+        } catch {
+            // Surface the failure and keep the current workspace — persisting
+            // a notes folder that can't be created would strand the app.
+            Log.fileSystem.error("Failed to switch workspace to \(trimmedPath): \(error.localizedDescription)")
+            let alert = NSAlert()
+            alert.messageText = "Can't Use This Notes Folder"
+            alert.informativeText = "Bugbook couldn't create or access \"\(trimmedPath)\".\n\(error.localizedDescription)"
+            alert.alertStyle = .warning
+            alert.runModal()
+            return
         }
 
         workspaceWatcher?.stop()
@@ -3639,7 +3057,12 @@ struct ContentView: View {
         }
 
         if !BugbookFeatureGate.shouldAutoOpenOnboardingAtLaunch {
-            openDailyNote()
+            // Open the daily note only when there is no restored document to
+            // show — a restored layout's focused document must not be
+            // clobbered by the launch start page.
+            if !workspaceManager.hasRestoredDocument {
+                openDailyNote()
+            }
             return
         }
 
@@ -3650,7 +3073,7 @@ struct ContentView: View {
         }
 
         refreshFileTree()
-        navigateToEntryInPane(
+        navigateToEntryInActiveTab(
             FileEntry(
                 id: onboardingPath,
                 name: (onboardingPath as NSString).lastPathComponent,
@@ -3689,16 +3112,9 @@ struct ContentView: View {
     }
 
     private var shouldAutoOpenOnboarding: Bool {
-        let workspaceHasMeaningfulContent = workspaceManager.activeWorkspace?.allLeaves.contains { leaf in
-            leaf.tabs.contains { content in
-                switch content {
-                case .terminal:
-                    return true
-                case .document(let file):
-                    return !file.isEmptyTab
-                }
-            }
-        } ?? false
+        let workspaceHasMeaningfulContent = workspaceManager.workspaces.contains { workspace in
+            workspace.openFile?.isEmptyTab == false
+        }
 
         guard !workspaceHasMeaningfulContent else { return false }
         return appState.openTabs.allSatisfy(\.isEmptyTab)
@@ -3729,8 +3145,8 @@ struct ContentView: View {
     }
 
     private func workspaceDocumentRestoreTargetsPrioritizingFocusedTab() -> [WorkspaceDocumentRestoreTarget] {
-        let focusedTabId = workspaceManager.focusedPaneTabID
-        var targets = workspaceManager.allDocumentLeaves().compactMap { _, _, file -> WorkspaceDocumentRestoreTarget? in
+        let focusedTabId = workspaceManager.activeTabID
+        var targets = workspaceManager.allDocuments().compactMap { _, file -> WorkspaceDocumentRestoreTarget? in
             guard file.kind == .page,
                   !file.path.isEmpty,
                   let entry = restoredEntry(for: file) else { return nil }
@@ -3789,6 +3205,18 @@ struct ContentView: View {
         }
 
         restoreWorkspaceDocumentsIfNeeded()
+    }
+
+    /// Lazy-load the active tab's document when it has none (a reopened tab,
+    /// or a restored tab the launch pass missed) so it never renders blank.
+    private func ensureActiveTabDocumentLoaded() {
+        guard let file = workspaceManager.focusedOpenFile,
+              file.kind == .page,
+              !file.path.isEmpty,
+              !file.isEmptyTab,
+              blockDocuments[file.id] == nil,
+              let entry = restoredEntry(for: file) else { return }
+        loadFileContentForPane(entry: entry, tabId: file.id)
     }
 
     private func restoredEntry(for file: OpenFile) -> FileEntry? {
@@ -3866,7 +3294,7 @@ struct ContentView: View {
         for file in appState.openTabs where shouldReloadFromDisk(file) {
             filesByTabId[file.id] = file
         }
-        for file in workspaceManager.allDocumentLeaves().map(\.file) where shouldReloadFromDisk(file) {
+        for file in workspaceManager.allDocuments().map(\.file) where shouldReloadFromDisk(file) {
             filesByTabId[file.id] = file
         }
 
@@ -3969,6 +3397,21 @@ struct ContentView: View {
 
         fileTreeRefreshTask?.cancel()
         fileTreeRefreshTask = Task.detached(priority: .utility) {
+            guard WorkspaceResolver.workspaceDirectoryExists(at: path) else {
+                await MainActor.run {
+                    guard self.fileTreeRefreshGeneration == generation,
+                          self.appState.workspacePath == path else { return }
+                    // Publish truthful state instead of silently keeping a
+                    // stale tree for a workspace that no longer exists.
+                    Log.fileSystem.error("Workspace directory missing at \(path) — publishing empty file tree")
+                    self.appState.fileTree = []
+                    self.appState.agentSkills = []
+                    self.refreshSidebarReferences(using: [])
+                    self.refreshFavorites(using: [])
+                    self.fileTreeRefreshTask = nil
+                }
+                return
+            }
             let tree = fileSystem.buildFileTree(at: path)
             guard !Task.isCancelled else { return }
             let skills = shouldScanAgentSurfaces ? fileSystem.scanSkills() : []
@@ -4253,37 +3696,6 @@ struct ContentView: View {
             Log.editor.error("Failed to load file: \(message)")
         case .missing, .cancelled:
             return
-        }
-    }
-
-    private func createNewFile() {
-        guard let workspace = appState.workspacePath else { return }
-        do {
-            let path = try fileSystem.createNewFile(in: workspace)
-            let entry = FileEntry(id: path, name: (path as NSString).lastPathComponent, path: path, isDirectory: false)
-            appState.openFile(entry)
-            loadFileContent(for: entry)
-            if let tab = appState.activeTab,
-               let doc = blockDocuments[tab.id],
-               let firstBlock = doc.blocks.first {
-                doc.focusedBlockId = firstBlock.id
-                doc.cursorPosition = 0
-            }
-            refreshFileTree()
-        } catch {
-            Log.fileSystem.error("Failed to create file: \(error.localizedDescription)")
-        }
-    }
-
-    private func createNewFileWithName(_ name: String) {
-        guard let workspace = appState.workspacePath else { return }
-        do {
-            let path = try fileSystem.createNewFile(in: workspace, name: name)
-            let entry = FileEntry(id: path, name: (path as NSString).lastPathComponent, path: path, isDirectory: false)
-            navigateToEntry(entry, inNewTab: true)
-            refreshFileTree()
-        } catch {
-            Log.fileSystem.error("Failed to create file: \(error.localizedDescription)")
         }
     }
 
@@ -4602,7 +4014,7 @@ struct ContentView: View {
                 guard !Task.isCancelled else { return }
                 let name = (path as NSString).lastPathComponent
                 let entry = FileEntry(id: path, name: name, path: path, isDirectory: false)
-                navigateToEntryInPane(entry)
+                navigateToEntryInActiveTab(entry)
                 refreshFileTree()
             } catch {
                 Log.fileSystem.error("Failed to open daily note: \(error.localizedDescription)")
@@ -4631,7 +4043,7 @@ struct ContentView: View {
                 guard !Task.isCancelled else { return }
                 let name = (location.hubPath as NSString).lastPathComponent
                 let entry = FileEntry(id: location.hubPath, name: name, path: location.hubPath, isDirectory: false)
-                navigateToEntryInPane(entry)
+                navigateToEntryInActiveTab(entry)
                 refreshFileTree()
             } catch {
                 Log.fileSystem.error("Failed to open meetings hub: \(error.localizedDescription)")
@@ -4813,17 +4225,13 @@ struct ContentView: View {
         }
     }
 
-    private func activeWorkspaceDocumentContext() -> (paneId: UUID, file: OpenFile)? {
-        guard let leaf = workspaceManager.focusedPane,
-              case .document(let file) = leaf.content else {
-            return nil
-        }
-        return (leaf.id, file)
+    private func activeWorkspaceDocumentContext() -> (tabId: UUID, file: OpenFile)? {
+        guard let file = workspaceManager.focusedOpenFile else { return nil }
+        return (file.id, file)
     }
 
     private func updateWorkspaceOpenFile(tabId: UUID, transform: (inout OpenFile) -> Void) {
-        guard let paneId = workspaceManager.leaf(containingTabId: tabId)?.id else { return }
-        workspaceManager.updatePaneOpenFile(paneId: paneId, tabId: tabId, transform: transform)
+        workspaceManager.updateOpenFile(tabId: tabId, persist: false, transform: transform)
     }
 
     private func rewriteOpenDocumentPathsAfterPageRename(from oldPath: String, to newPath: String) {
@@ -4842,7 +4250,7 @@ struct ContentView: View {
             )
         }
 
-        let workspaceTabIDs = Set(workspaceManager.allDocumentLeaves().map(\.file.id))
+        let workspaceTabIDs = Set(workspaceManager.allDocuments().map(\.file.id))
         for tabID in workspaceTabIDs {
             workspaceManager.updateOpenFile(tabId: tabID, persist: false) { file in
                 rewriteOpenFilePath(
@@ -4854,6 +4262,9 @@ struct ContentView: View {
                 )
             }
         }
+        // A rename changes tab identity on disk — persist the layout so a
+        // relaunch doesn't restore tabs pointing at the old path.
+        workspaceManager.schedulePersist()
 
         for document in blockDocuments.values {
             if let filePath = document.filePath {
@@ -4990,7 +4401,7 @@ struct ContentView: View {
 
         // Update on-disk markdown files that aren't currently open
         guard let workspace = appState.workspacePath else { return }
-        let workspaceOpenPaths = Set(workspaceManager.allDocumentLeaves().map(\.file.path))
+        let workspaceOpenPaths = Set(workspaceManager.allDocuments().map(\.file.path))
         let openPaths = Set(appState.openTabs.map(\.path)).union(workspaceOpenPaths)
         let oldLink = "[[\(oldName)]]"
         let newLink = "[[\(newName)]]"
@@ -5037,7 +4448,7 @@ struct ContentView: View {
     private func flushDirtyTabs() {
         saveTask?.cancel()
         saveTask = nil
-        let workspaceDirtyIds = workspaceManager.allDocumentLeaves()
+        let workspaceDirtyIds = workspaceManager.allDocuments()
             .map(\.file)
             .filter {
                 $0.isDirty
@@ -5300,8 +4711,8 @@ struct ContentView: View {
         let currentName = (oldPath as NSString).lastPathComponent.replacingOccurrences(of: ".md", with: "")
         guard title != currentName else { return oldPath }
 
-        let sanitized = title.replacingOccurrences(of: "[/\\\\?%*:|\"<>]", with: "-", options: .regularExpression)
-        guard !sanitized.isEmpty else { return oldPath }
+        let sanitized = FileSystemService.filenameSafeTitle(title)
+        guard !sanitized.isEmpty, sanitized != currentName else { return oldPath }
 
         let newPath = (parentDir as NSString).appendingPathComponent("\(sanitized).md")
         guard !FileManager.default.fileExists(atPath: newPath) else { return oldPath }
@@ -5626,7 +5037,7 @@ struct ContentView: View {
         }
 
         if let entry = findEntry(in: appState.fileTree) {
-            navigateToEntryInPane(entry)
+            navigateToEntryInActiveTab(entry)
         }
     }
 
@@ -5634,7 +5045,7 @@ struct ContentView: View {
         guard FileManager.default.fileExists(atPath: path) else { return }
 
         if let existing = fileSystem.findEntry(path: path, in: appState.fileTree) {
-            navigateToEntryInPane(existing)
+            navigateToEntryInActiveTab(existing)
             return
         }
 
@@ -5645,7 +5056,7 @@ struct ContentView: View {
             isDirectory: false,
             kind: .database
         )
-        navigateToEntryInPane(entry)
+        navigateToEntryInActiveTab(entry)
     }
 
     private func resolveDatabasePath(from raw: String) -> String? {
@@ -5763,7 +5174,7 @@ struct ContentView: View {
             let kind: TabKind = isDatabase ? .database : .page
             entry = FileEntry(id: path, name: name, path: path, isDirectory: false, kind: kind)
         }
-        navigateToEntryInPane(entry)
+        navigateToEntryInActiveTab(entry)
     }
 
     @ViewBuilder
